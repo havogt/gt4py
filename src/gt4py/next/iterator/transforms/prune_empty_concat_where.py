@@ -9,19 +9,16 @@ import dataclasses
 from typing import TypeVar
 
 from gt4py.eve import NodeTranslator, PreserveLocationVisitor
-from gt4py.eve.extended_typing import Container, Self
-from gt4py.next import common
+from gt4py.eve.extended_typing import Self
 from gt4py.next.iterator import ir as itir
-from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, domain_utils
-
-
-def _filter_domain(
-    domain: domain_utils.SymbolicDomain, dims: Container[common.Dimension]
-) -> domain_utils.SymbolicDomain:
-    return domain_utils.SymbolicDomain(
-        grid_type=domain.grid_type,
-        ranges={d: r for d, r in domain.ranges.items() if d in dims},
-    )
+from gt4py.next.iterator.ir_utils import (
+    common_pattern_matcher as cpm,
+    domain_utils,
+    ir_makers as im,
+)
+from gt4py.next.iterator.transforms import infer_domain
+from gt4py.next.iterator.type_system import inference as type_inference
+from gt4py.next.type_system import type_info, type_specifications as ts
 
 
 PRG = TypeVar("PRG", bound=itir.Program | itir.Expr)
@@ -30,16 +27,33 @@ PRG = TypeVar("PRG", bound=itir.Program | itir.Expr)
 @dataclasses.dataclass
 class _PruneEmptyConcatWhere(PreserveLocationVisitor, NodeTranslator):
     """
-    Prune `concat_where` expression with one branch never being accessed.
+    Prune `concat_where` expressions with one branch never being selected.
 
-    This pass requires domain inference to be executed before.
+    A branch is never selected exactly if its inferred domain, i.e. the intersection of the
+    domain of the `concat_where` with the condition (respectively its complement for the false
+    branch), is empty.
 
-    This pass the true and false branch values to be fields, not tuples of fields. Execute
-     `gt4py.next.iterator.transforms.concat_where.expand_tuple_args` before.
+    This pass requires domain and type inference to be executed before.
 
-    >>> from gt4py.next.iterator.ir_utils import ir_makers as im
+    This pass only applies if the true and false branch values are fields, not tuples of
+    fields; `concat_where` expressions on tuples are left untouched. Execute
+    `gt4py.next.iterator.transforms.concat_where.expand_tuple_args` before to prune them.
+
+    >>> from gt4py.next import common
     >>> IDim = common.Dimension("IDim")
-    >>> expr = im.concat_where(im.domain(common.GridType.UNSTRUCTURED, {IDim: (0, 0)}), "a", "b")
+    >>> field_t = ts.FieldType(dims=[IDim], dtype=ts.ScalarType(kind=ts.ScalarKind.FLOAT64))
+    >>> expr = im.concat_where(
+    ...     im.domain(common.GridType.CARTESIAN, {IDim: (10, itir.InfinityLiteral.POSITIVE)}),
+    ...     im.ref("a", field_t),
+    ...     im.ref("b", field_t),
+    ... )
+    >>> expr, _ = infer_domain.infer_expr(
+    ...     expr,
+    ...     domain_utils.SymbolicDomain.from_expr(
+    ...         im.domain(common.GridType.CARTESIAN, {IDim: (0, 10)})
+    ...     ),
+    ...     offset_provider={},
+    ... )
     >>> assert prune_empty_concat_where(expr) == im.ref("b")
     """
 
@@ -53,25 +67,61 @@ class _PruneEmptyConcatWhere(PreserveLocationVisitor, NodeTranslator):
         node = self.generic_visit(node)
 
         if cpm.is_call_to(node, "concat_where"):
+            type_inference.reinfer(node)
+            if not isinstance(node.type, (ts.FieldType, ts.ScalarType)):
+                return node
+
+            def make_broadcast_explicit(branch: itir.Expr) -> itir.Expr:
+                assert isinstance(branch.type, (ts.FieldType, ts.ScalarType))
+                assert isinstance(node.type, (ts.FieldType, ts.ScalarType))
+                if type_info.extract_dims(branch.type) != type_info.extract_dims(node.type):
+                    return im.broadcast(branch, type_info.extract_dims(node.type))
+                return branch
+
             cond_expr, tb, fb = node.args
 
-            if tb == fb:
-                # note: as long as we visited the args we have a copy here, so no need to copy again
-                tb.annex.domain = node.annex.domain
-                return tb
-
-            cond = domain_utils.SymbolicDomain.from_expr(cond_expr)
-            if cond.empty():
-                return node.args[2]
-
-            tb_domain, fb_domain = (
-                _filter_domain(arg.annex.domain, cond.ranges.keys()) for arg in node.args[1:]
+            # transform implicit broadcast in the branches in explicit ones and reinfer domain,
+            # since the domain of a branch is restricted to the branch's own dimensions. E.g.,
+            # in `concat_where(K < 0, a, b)` with `a: Field[[Vertex]]` accessed on
+            # `Vertex: [0, 10), K: [0, 10)` the domain of `a` is just `Vertex: [0, 10)` — the
+            #  empty range `K: [0, 0)`, which decides that `a` is never selected, is dropped as
+            # `a` does not have the `K` dimension — while the domain of the corresponding
+            # `broadcast(a, (Vertex, K))` retains it. Domain inference instead of computing the
+            # domain of the broadcast is used for simplicity and to not duplicate the domain
+            # semantics of `concat_where`.
+            node_with_explicit_broadcast, _ = infer_domain.infer_expr(
+                im.concat_where(
+                    cond_expr, make_broadcast_explicit(tb), make_broadcast_explicit(fb)
+                ),
+                node.annex.domain,
+                offset_provider={},  # not needed on field-view level expressions
+                revisit_already_inferred=False,
             )
-            assert all(isinstance(d, domain_utils.SymbolicDomain) for d in (tb_domain, fb_domain))
-            if tb_domain.empty():
-                return node.args[2]
-            if fb_domain.empty():
-                return node.args[1]
+            cond_expr, tb, fb = node_with_explicit_broadcast.args
+
+            if tb == fb:
+                # The branch is selected on the entire domain of the `concat_where`, but its
+                #  domains were inferred from the region where each branch instance is selected.
+                #  Reinfer on the full domain, e.g. in `concat_where(2 <= K, a, broadcast(a,
+                #  (Vertex, K)))` the `a` inside the surviving `broadcast` would otherwise keep
+                #  the domain `K: [0, 2)` of the true branch.
+                # note: as long as we visited the args we have a copy here, so no need to copy again
+                new_node, _ = infer_domain.infer_expr(
+                    tb,
+                    node.annex.domain,
+                    keep_existing_domains=False,
+                    revisit_already_inferred=True,
+                    offset_provider={},
+                )
+                return new_node
+
+            if not isinstance(node.annex.domain, domain_utils.SymbolicDomain):
+                return node
+
+            if tb.annex.domain.empty():
+                return fb
+            if fb.annex.domain.empty():
+                return tb
 
         return node
 
