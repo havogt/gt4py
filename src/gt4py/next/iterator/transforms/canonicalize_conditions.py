@@ -179,7 +179,12 @@ class CanonicalizeConditions(
         ]
         if not uses or _uses(body, name) != len(uses):
             return None
-        return im.let(name, negated)(_SwapMaskUses(name=name).visit(body))
+        swapped = _SwapMaskUses(name=name).visit(body)
+        if isinstance(negated, itir.SymRef):
+            # the binding is now trivial, and on the field-view driver nothing after this
+            # point inlines it, so the two spellings would differ by a bare redex
+            return _Substitute(name=name, value=negated).visit(swapped)
+        return im.let(name, negated)(swapped)
 
 
 def _mask_shape(node: itir.Node) -> Optional[tuple[int, Optional[tuple[int, int]]]]:
@@ -254,6 +259,15 @@ def _negation_argument(expr: itir.Expr) -> Optional[itir.Expr]:
     ):
         return None
     return expr.args[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Substitute(eve.NodeTranslator, eve.PreserveLocationVisitor):
+    name: str
+    value: itir.Expr
+
+    def visit_SymRef(self, node: itir.SymRef, **kwargs) -> itir.Expr:
+        return self.value if str(node.id) == self.name else node
 
 
 @dataclasses.dataclass(frozen=True)

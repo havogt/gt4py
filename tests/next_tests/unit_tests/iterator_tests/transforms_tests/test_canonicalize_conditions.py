@@ -188,7 +188,19 @@ def test_let_field_if_not_swap():
     testee = im.let("cond", _negate("m"))(
         im.make_tuple(_where("cond", "a", "b"), _where("cond", "c", "d"))
     )
-    expected = im.let("cond", "m")(
+    # the binding is trivial after the rewrite, so it is inlined: nothing on the field-view
+    # driver would do it later, and the two spellings would differ by a bare redex
+    expected = im.make_tuple(_where("m", "b", "a"), _where("m", "d", "c"))
+
+    assert CanonicalizeConditions.apply(testee, Transformation.LET_FIELD_IF_NOT_SWAP) == expected
+
+
+def test_let_field_if_not_swap_keeps_a_non_trivial_binding():
+    mask = im.as_fieldop(im.lambda_("q")(im.deref("q")))("m")
+    testee = im.let("cond", _negate(mask))(
+        im.make_tuple(_where("cond", "a", "b"), _where("cond", "c", "d"))
+    )
+    expected = im.let("cond", mask)(
         im.make_tuple(_where("cond", "b", "a"), _where("cond", "d", "c"))
     )
 
@@ -199,7 +211,8 @@ def test_the_two_tuple_spellings_of_a_mask_agree():
     negated = im.let("cond", _negate("m"))(
         im.make_tuple(_where("cond", "b", "a"), _where("cond", "d", "c"))
     )
-    plain = im.let("cond", "m")(im.make_tuple(_where("cond", "a", "b"), _where("cond", "c", "d")))
+    # what `where(m, (a, c), (b, d))` lowers to: the mask is a parameter, so there is no let
+    plain = im.make_tuple(_where("m", "a", "b"), _where("m", "c", "d"))
 
     assert CanonicalizeConditions.apply(negated) == CanonicalizeConditions.apply(plain)
 
