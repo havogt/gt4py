@@ -72,13 +72,15 @@ def cases():
                 dom(IDim, NEG, "s"), "b", im.concat_where(dom(IDim, NEG, "t"), "a", "b")
             ),
         ),
-        (  # C0: the unsorted conjunction gives the same chain as the sorted one
+        (  # C0: the unsorted conjunction gives the same chain as the sorted one, and the
+            # chain is ascending and right-nested because the key is the bound each range has
+            # *after* `UNBOUNDED_BELOW`
             im.concat_where(im.and_(dom(IDim, 3, POS), dom(IDim, NEG, 5)), "a", "b"),
-            im.concat_where(dom(IDim, NEG, 5), im.concat_where(dom(IDim, NEG, 3), "b", "a"), "b"),
+            im.concat_where(dom(IDim, NEG, 3), "b", im.concat_where(dom(IDim, NEG, 5), "a", "b")),
         ),
         (
             im.concat_where(im.and_(dom(IDim, NEG, 5), dom(IDim, 3, POS)), "a", "b"),
-            im.concat_where(dom(IDim, NEG, 5), im.concat_where(dom(IDim, NEG, 3), "b", "a"), "b"),
+            im.concat_where(dom(IDim, NEG, 3), "b", im.concat_where(dom(IDim, NEG, 5), "a", "b")),
         ),
         (  # C0 across dimensions: horizontal before vertical, then by name
             im.concat_where(
@@ -138,8 +140,8 @@ def test_unbounded_below_is_a_fixed_point_on_the_full_space():
 
 
 def test_sort_domain_operands_alone():
-    testee = im.concat_where(im.and_(dom(IDim, 3, POS), dom(IDim, NEG, 5)), "a", "b")
-    expected = im.concat_where(im.and_(dom(IDim, NEG, 5), dom(IDim, 3, POS)), "a", "b")
+    testee = im.concat_where(im.and_(dom(IDim, NEG, 5), dom(IDim, 3, POS)), "a", "b")
+    expected = im.concat_where(im.and_(dom(IDim, 3, POS), dom(IDim, NEG, 5)), "a", "b")
 
     assert CanonicalizeDomainArgument.apply(testee, Transformation.SORT_DOMAIN_OPERANDS) == expected
 

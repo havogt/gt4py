@@ -80,8 +80,8 @@ def _bound_le(a: itir.Expr, b: itir.Expr) -> Optional[bool]:
     return a_value <= b_value
 
 
-#: (dimension kind, dimension name, orientation, lower bound, upper bound)
-_DomainSortKey = tuple[str, str, int, float, float]
+#: (dimension kind, dimension name, bound after `UNBOUNDED_BELOW`, remaining bound)
+_DomainSortKey = tuple[str, str, float, float]
 
 
 def _domain_sort_key(expr: itir.Expr) -> Optional[_DomainSortKey]:
@@ -92,8 +92,11 @@ def _domain_sort_key(expr: itir.Expr) -> Optional[_DomainSortKey]:
     start, stop = _bound_value(range_.start), _bound_value(range_.stop)
     if start is None or stop is None:
         return None
-    orientation = 0 if start == -math.inf else (2 if stop == math.inf else 1)
-    return (dim.kind.value, dim.value, orientation, start, stop)
+    # `[b, inf[` is keyed on `b`, the bound of the `[-inf, b[` that `UNBOUNDED_BELOW` turns it
+    # into: the sort has to agree with the orientation flip that follows it, or the chain the
+    # split emits is descending and left-nested where the canonical chain is the other way.
+    key_bound, other_bound = (stop, start) if start == -math.inf else (start, stop)
+    return (dim.kind.value, dim.value, key_bound, other_bound)
 
 
 def _flatten(node: itir.Expr, op: str) -> list[itir.Expr]:
