@@ -7,11 +7,14 @@
 # SPDX-License-Identifier: BSD-3-Clause
 import pytest
 
+import gt4py.next as gtx
 from gt4py.next.iterator.ir_utils import ir_makers as im
 from gt4py.next.iterator.transforms.canonicalize_conditions import CanonicalizeConditions
 
 
 Transformation = CanonicalizeConditions.Transformation
+
+IDim = gtx.Dimension("IDim")
 
 
 def test_if_not_swap():
@@ -111,4 +114,70 @@ def test_idempotent():
     )
 
     once = CanonicalizeConditions.apply(testee)
+    assert CanonicalizeConditions.apply(once) == once
+
+
+def _negate(field):
+    return im.as_fieldop(im.lambda_("q")(im.not_(im.deref("q"))))(field)
+
+
+def _where(cond, true_branch, false_branch):
+    return im.as_fieldop(
+        im.lambda_("c", "x", "y")(im.if_(im.deref("c"), im.deref("x"), im.deref("y")))
+    )(cond, true_branch, false_branch)
+
+
+def test_field_if_not_swap():
+    testee = _where(_negate("m"), "a", "b")
+    expected = _where("m", "b", "a")
+
+    assert CanonicalizeConditions.apply(testee, Transformation.FIELD_IF_NOT_SWAP) == expected
+
+
+def test_field_if_not_swap_falls_back_to_the_body_when_a_branch_is_not_a_bare_deref():
+    testee = im.as_fieldop(
+        im.lambda_("c", "x", "y")(im.if_(im.deref("c"), im.plus(im.deref("x"), 1), im.deref("y")))
+    )(_negate("m"), "a", "b")
+    expected = im.as_fieldop(
+        im.lambda_("c", "x", "y")(im.if_(im.deref("c"), im.deref("y"), im.plus(im.deref("x"), 1)))
+    )("m", "a", "b")
+
+    assert CanonicalizeConditions.apply(testee, Transformation.FIELD_IF_NOT_SWAP) == expected
+
+
+def test_the_two_field_level_spellings_of_a_mask_agree():
+    # `where(m, a, b)` and `where(~m, b, a)`, as the frontend lowers them
+    assert CanonicalizeConditions.apply(
+        _where(_negate("m"), "b", "a")
+    ) == CanonicalizeConditions.apply(_where("m", "a", "b"))
+
+
+def test_field_if_not_swap_needs_a_single_use_of_the_condition():
+    # `c` is read twice, so dropping the negation would change the other read
+    testee = im.as_fieldop(
+        im.lambda_("c", "x", "y")(
+            im.if_(im.deref("c"), im.deref("x"), im.and_(im.deref("c"), im.deref("y")))
+        )
+    )(_negate("m"), "a", "b")
+
+    assert CanonicalizeConditions.apply(testee, Transformation.FIELD_IF_NOT_SWAP) == testee
+
+
+def test_field_if_not_swap_leaves_a_negation_carrying_a_domain():
+    domain = im.domain("cartesian_domain", {IDim: (0, 10)})
+    negation = im.as_fieldop(im.lambda_("q")(im.not_(im.deref("q"))), domain)("m")
+    testee = _where(negation, "a", "b")
+
+    assert CanonicalizeConditions.apply(testee, Transformation.FIELD_IF_NOT_SWAP) == testee
+
+
+def test_field_if_not_swap_leaves_a_non_negation_argument():
+    testee = _where(im.as_fieldop(im.lambda_("q")(im.deref("q")))("m"), "a", "b")
+
+    assert CanonicalizeConditions.apply(testee, Transformation.FIELD_IF_NOT_SWAP) == testee
+
+
+def test_field_if_not_swap_idempotent():
+    once = CanonicalizeConditions.apply(_where(_negate("m"), "a", "b"))
+
     assert CanonicalizeConditions.apply(once) == once
