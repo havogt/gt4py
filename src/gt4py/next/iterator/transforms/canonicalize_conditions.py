@@ -72,6 +72,11 @@ class CanonicalizeConditions(
         # -> `(⇑(λ(c, x, y) → if ·c then b else a))(m, s, t)`
         FIELD_IF_NOT_SWAP = enum.auto()
 
+        # the same, where the negation reaches its uses through a binder:
+        # `(λ(c) → {F(c, s, t), F(c, u, v)})((⇑(λ(q) → ¬·q))(m))`
+        # -> `(λ(c) → {F(c, t, s), F(c, v, u)})(m)`
+        LET_FIELD_IF_NOT_SWAP = enum.auto()
+
         @classmethod
         def all(cls) -> CanonicalizeConditions.Transformation:
             return functools.reduce(operator.or_, cls.__members__.values())
@@ -127,64 +132,143 @@ class CanonicalizeConditions(
         # own, so the value-level `IF_NOT_SWAP` never sees a `not_` at the condition: the
         # condition is a plain deref of a parameter and the negation is one level out. The two
         # meet only after `fuse_as_fieldop`, which is past the point this pass runs at.
-        if not cpm.is_applied_as_fieldop(node):
+        shape = _mask_shape(node)
+        if shape is None:
             return None
-        stencil = node.fun.args[0]
-        if not isinstance(stencil, itir.Lambda) or not cpm.is_call_to(stencil.expr, "if_"):
-            return None
-        cond, true_branch, false_branch = stencil.expr.args
-        if not cpm.is_call_to(cond, "deref"):
-            return None
-        (cond_arg,) = cond.args
-        if not isinstance(cond_arg, itir.SymRef):
-            return None
-        params = [str(param.id) for param in stencil.params]
-        if str(cond_arg.id) not in params:
-            return None
-        index = params.index(str(cond_arg.id))
-        # the parameter's value changes, so any other use of it would change meaning
-        if _uses(stencil, cond_arg.id) != 1:
-            return None
-        negation = node.args[index]
-        if not cpm.is_applied_as_fieldop(negation) or len(negation.args) != 1:
-            return None
-        # a domain on the negation would be dropped with it
-        if len(negation.fun.args) != 1:
-            return None
-        neg_stencil = negation.fun.args[0]
-        if (
-            not isinstance(neg_stencil, itir.Lambda)
-            or len(neg_stencil.params) != 1
-            or not cpm.is_call_to(neg_stencil.expr, "not_")
-        ):
-            return None
-        (negated,) = neg_stencil.expr.args
-        if not cpm.is_call_to(negated, "deref") or not cpm.is_ref_to(
-            negated.args[0], neg_stencil.params[0].id
-        ):
+        assert isinstance(node, itir.FunCall) and isinstance(node.fun, itir.FunCall)
+        index, branches = shape
+        negated = _negation_argument(node.args[index])
+        if negated is None:
             return None
         new_args = list(node.args)
-        new_args[index] = negation.args[0]
+        new_args[index] = negated
+        if branches is None:
+            stencil = node.fun.args[0]
+            assert isinstance(stencil, itir.Lambda) and isinstance(stencil.expr, itir.FunCall)
+            cond, true_branch, false_branch = stencil.expr.args
+            new_stencil = im.lambda_(*stencil.params)(im.if_(cond, false_branch, true_branch))
+            return im.as_fieldop(new_stencil, *node.fun.args[1:])(*new_args)
         # `where` always lowers to the same three-parameter stencil, so the branches are plain
         # derefs and the swap belongs in the arguments; putting it in the body instead would
         # leave the two spellings of one mask at two different terms.
-        branch_params = [
-            str(branch.args[0].id)
-            if cpm.is_call_to(branch, "deref") and isinstance(branch.args[0], itir.SymRef)
-            else None
-            for branch in (true_branch, false_branch)
-        ]
-        if (
-            None not in branch_params
-            and branch_params[0] != branch_params[1]
-            and all(param in params for param in branch_params)
-            and all(_uses(stencil, param) == 1 for param in branch_params if param)
+        i, j = branches
+        new_args[i], new_args[j] = new_args[j], new_args[i]
+        return itir.FunCall(fun=node.fun, args=new_args)
+
+    def transform_let_field_if_not_swap(self, node: itir.Node, **kwargs) -> Optional[itir.Node]:
+        # A tuple-valued `where` does not lower through the three-parameter stencil: it goes
+        # through `process_elements` under one shared `let`, so every component reads the
+        # negation through a binder and `FIELD_IF_NOT_SWAP` sees a `SymRef`. Rewriting the
+        # binding together with all of its uses is the same rule on the let-expansion.
+        if not (cpm.is_let(node) and len(node.fun.params) == 1):
+            return None
+        name = str(node.fun.params[0].id)
+        negated = _negation_argument(node.args[0])
+        if negated is None:
+            return None
+        body = node.fun.expr
+        if any(
+            name in [str(param.id) for param in lam.params]
+            for lam in body.pre_walk_values().if_isinstance(itir.Lambda)
         ):
-            i, j = (params.index(param) for param in branch_params if param)
-            new_args[i], new_args[j] = new_args[j], new_args[i]
-            return im.as_fieldop(stencil, *node.fun.args[1:])(*new_args)
-        new_stencil = im.lambda_(*stencil.params)(im.if_(cond, false_branch, true_branch))
-        return im.as_fieldop(new_stencil, *node.fun.args[1:])(*new_args)
+            return None
+        uses = [
+            call
+            for call in body.pre_walk_values().if_isinstance(itir.FunCall)
+            if _mask_use(call, name) is not None
+        ]
+        if not uses or _uses(body, name) != len(uses):
+            return None
+        return im.let(name, negated)(_SwapMaskUses(name=name).visit(body))
+
+
+def _mask_shape(node: itir.Node) -> Optional[tuple[int, Optional[tuple[int, int]]]]:
+    """`(condition position, the two branch argument positions)` of a `where`-shaped call."""
+    if not isinstance(node, itir.FunCall) or not cpm.is_applied_as_fieldop(node):
+        return None
+    assert isinstance(node.fun, itir.FunCall)
+    stencil = node.fun.args[0]
+    if not isinstance(stencil, itir.Lambda) or not cpm.is_call_to(stencil.expr, "if_"):
+        return None
+    cond, true_branch, false_branch = stencil.expr.args
+    if not cpm.is_call_to(cond, "deref") or not isinstance(cond.args[0], itir.SymRef):
+        return None
+    params = [str(param.id) for param in stencil.params]
+    name = str(cond.args[0].id)
+    if name not in params or len(node.args) != len(params):
+        return None
+    # the parameter's value changes, so any other use of it would change meaning
+    if _uses(stencil, name) != 1:
+        return None
+    index = params.index(name)
+    branch_names = [
+        str(branch.args[0].id)
+        if cpm.is_call_to(branch, "deref") and isinstance(branch.args[0], itir.SymRef)
+        else None
+        for branch in (true_branch, false_branch)
+    ]
+    first, second = branch_names
+    if (
+        first is None
+        or second is None
+        or first == second
+        or first not in params
+        or second not in params
+        or _uses(stencil, first) != 1
+        or _uses(stencil, second) != 1
+    ):
+        return index, None
+    return index, (params.index(first), params.index(second))
+
+
+def _mask_use(node: itir.Node, name: str) -> Optional[tuple[int, tuple[int, int]]]:
+    """A `where`-shaped call reading `name` as its condition, with swappable branch arguments."""
+    shape = _mask_shape(node)
+    if shape is None:
+        return None
+    assert isinstance(node, itir.FunCall)
+    index, branches = shape
+    if branches is None or not cpm.is_ref_to(node.args[index], name):
+        return None
+    return index, branches
+
+
+def _negation_argument(expr: itir.Expr) -> Optional[itir.Expr]:
+    """The argument of a single-argument `not_` field operation carrying no domain."""
+    if not isinstance(expr, itir.FunCall) or not cpm.is_applied_as_fieldop(expr):
+        return None
+    assert isinstance(expr.fun, itir.FunCall)
+    if len(expr.args) != 1 or len(expr.fun.args) != 1:
+        # a domain on the negation would be dropped with it
+        return None
+    stencil = expr.fun.args[0]
+    if (
+        not isinstance(stencil, itir.Lambda)
+        or len(stencil.params) != 1
+        or not cpm.is_call_to(stencil.expr, "not_")
+    ):
+        return None
+    (negated,) = stencil.expr.args
+    if not cpm.is_call_to(negated, "deref") or not cpm.is_ref_to(
+        negated.args[0], stencil.params[0].id
+    ):
+        return None
+    return expr.args[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class _SwapMaskUses(eve.NodeTranslator, eve.PreserveLocationVisitor):
+    name: str
+
+    def visit_FunCall(self, node: itir.FunCall, **kwargs) -> itir.Node:
+        node = self.generic_visit(node, **kwargs)
+        use = _mask_use(node, self.name)
+        if use is None:
+            return node
+        _, (i, j) = use
+        args = list(node.args)
+        args[i], args[j] = args[j], args[i]
+        return itir.FunCall(fun=node.fun, args=args)
 
 
 canonicalize_conditions = CanonicalizeConditions.apply

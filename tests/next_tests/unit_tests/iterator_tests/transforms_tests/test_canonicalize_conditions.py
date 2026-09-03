@@ -181,3 +181,38 @@ def test_field_if_not_swap_idempotent():
     once = CanonicalizeConditions.apply(_where(_negate("m"), "a", "b"))
 
     assert CanonicalizeConditions.apply(once) == once
+
+
+def test_let_field_if_not_swap():
+    # `where(~m, (a, b), (c, d))`: the tuple path shares one let-bound negation
+    testee = im.let("cond", _negate("m"))(
+        im.make_tuple(_where("cond", "a", "b"), _where("cond", "c", "d"))
+    )
+    expected = im.let("cond", "m")(
+        im.make_tuple(_where("cond", "b", "a"), _where("cond", "d", "c"))
+    )
+
+    assert CanonicalizeConditions.apply(testee, Transformation.LET_FIELD_IF_NOT_SWAP) == expected
+
+
+def test_the_two_tuple_spellings_of_a_mask_agree():
+    negated = im.let("cond", _negate("m"))(
+        im.make_tuple(_where("cond", "b", "a"), _where("cond", "d", "c"))
+    )
+    plain = im.let("cond", "m")(im.make_tuple(_where("cond", "a", "b"), _where("cond", "c", "d")))
+
+    assert CanonicalizeConditions.apply(negated) == CanonicalizeConditions.apply(plain)
+
+
+def test_let_field_if_not_swap_needs_every_use_to_be_a_mask_condition():
+    testee = im.let("cond", _negate("m"))(im.make_tuple(_where("cond", "a", "b"), "cond"))
+
+    assert CanonicalizeConditions.apply(testee, Transformation.LET_FIELD_IF_NOT_SWAP) == testee
+
+
+def test_let_field_if_not_swap_declines_on_a_shadowed_binder():
+    testee = im.let("cond", _negate("m"))(
+        im.as_fieldop(im.lambda_("cond")(im.deref("cond")))(_where("cond", "a", "b"))
+    )
+
+    assert CanonicalizeConditions.apply(testee, Transformation.LET_FIELD_IF_NOT_SWAP) == testee
