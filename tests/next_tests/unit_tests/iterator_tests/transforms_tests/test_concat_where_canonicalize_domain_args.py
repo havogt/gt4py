@@ -78,3 +78,14 @@ def test_keep_evaluation_order():
     assert inline_lambdas.InlineLambdas.apply(
         actual, opcount_preserving=True
     ) == inline_lambdas.InlineLambdas.apply(default, opcount_preserving=True)
+
+
+def test_let_bound_domain_used_twice():
+    domain = im.domain(common.GridType.CARTESIAN, {IDim: (itir.InfinityLiteral.NEGATIVE, 2)})
+    testee = im.let("d", domain)(
+        im.plus(im.concat_where("d", "a", "b"), im.concat_where("d", "b", "a"))
+    )
+
+    actual = concat_where.canonicalize_domain_argument(testee)
+
+    assert actual == im.plus(im.concat_where(domain, "a", "b"), im.concat_where(domain, "b", "a"))
