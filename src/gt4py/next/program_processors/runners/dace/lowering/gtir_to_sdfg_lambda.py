@@ -755,18 +755,21 @@ class LambdaToDataflow(eve.NodeVisitor):
             input_memlets: The memlets that provide input data to the SDFG, will be updated inside this function.
         """
         if isinstance(arg, IndexIteratorExpr):
-            if not all(isinstance(index, SymbolExpr) for index in arg.indices.values()):
-                raise NotImplementedError(
-                    "Dynamic indices of 'index' iterator in if-branch are not supported."
-                )
-            return arg
+            return dataclasses.replace(
+                arg,
+                indices=self._visit_if_branch_indices(
+                    sdfg, state, param_name, arg.indices, input_memlets
+                ),
+            )
 
         if isinstance(arg, (MemletExpr, ValueExpr)):
             arg_desc = arg.dc_node.desc(self.sdfg)
             arg_expr = arg
         elif isinstance(arg, IteratorExpr):
             arg_desc = arg.field.desc(self.sdfg)
-            if deref_on_input_memlet:
+            if deref_on_input_memlet and all(
+                isinstance(arg.indices[dim], SymbolExpr) for dim, _ in arg.field_domain
+            ):
                 # If the iterator is just dereferenced inside the branch state,
                 # we can access the array outside the nested SDFG and pass the
                 # local data. This approach makes the data dependencies of nested
@@ -796,7 +799,12 @@ class LambdaToDataflow(eve.NodeVisitor):
 
         inner_node = state.add_access(param_name)
         if isinstance(arg, IteratorExpr):
-            return IteratorExpr(inner_node, arg.gt_dtype, arg.field_domain, arg.indices)
+            return IteratorExpr(
+                inner_node,
+                arg.gt_dtype,
+                arg.field_domain,
+                self._visit_if_branch_indices(sdfg, state, param_name, arg.indices, input_memlets),
+            )
         elif isinstance(arg_expr, MemletExpr):
             # The data descriptor inside the nested SDFG is a copy of the full outer
             # container, because a nested SDFG connector has to be equivalent to the
@@ -805,6 +813,30 @@ class LambdaToDataflow(eve.NodeVisitor):
             return MemletExpr(inner_node, arg_expr.gt_field, copy.deepcopy(arg_expr.subset))
         else:
             return ValueExpr(inner_node, arg.gt_dtype)
+
+    def _visit_if_branch_indices(
+        self,
+        sdfg: dace.SDFG,
+        state: dace.SDFGState,
+        param_name: str,
+        indices: dict[gtx_common.Dimension, DataExpr],
+        input_memlets: dict[str, MemletExpr | ValueExpr],
+    ) -> dict[gtx_common.Dimension, DataExpr]:
+        """
+        Helper method to be called by `_visit_if_branch_arg()` to pass the iterator indices
+        computed outside the nested SDFG, i.e. dynamic offsets or neighbor indices, as inputs.
+        """
+        inner_indices: dict[gtx_common.Dimension, DataExpr] = {}
+        for dim, index in indices.items():
+            if isinstance(index, SymbolExpr):
+                inner_indices[dim] = index
+                continue
+            inner_index = self._visit_if_branch_arg(
+                sdfg, state, f"{param_name}_{dim.value}_index", index, False, input_memlets
+            )
+            assert isinstance(inner_index, (MemletExpr, ValueExpr))
+            inner_indices[dim] = inner_index
+        return inner_indices
 
     def _visit_if_branch(
         self,
