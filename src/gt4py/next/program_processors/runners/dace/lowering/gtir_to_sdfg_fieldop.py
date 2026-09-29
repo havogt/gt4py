@@ -29,7 +29,11 @@ from dace import nodes as dace_nodes, subsets as dace_subsets
 from gt4py.eve.xtyping import MaybeNestedInTuple
 from gt4py.next import common as gtx_common, utils as gtx_utils
 from gt4py.next.iterator import ir as gtir
-from gt4py.next.iterator.ir_utils import domain_utils, ir_makers as im
+from gt4py.next.iterator.ir_utils import (
+    common_pattern_matcher as cpm,
+    domain_utils,
+    ir_makers as im,
+)
 from gt4py.next.iterator.transforms import infer_domain
 from gt4py.next.program_processors.runners.dace.lowering import (
     gtir_domain,
@@ -47,7 +51,11 @@ def parse_fieldop_arg(
     sdfg_builder: gtir_to_sdfg.SDFGBuilder,
     domain: gtir_domain.FieldopDomain,
     by_value: bool = False,
-) -> MaybeNestedInTuple[gtir_to_sdfg_lambda.IteratorExpr | gtir_to_sdfg_lambda.MemletExpr]:
+) -> MaybeNestedInTuple[
+    gtir_to_sdfg_lambda.IteratorExpr
+    | gtir_to_sdfg_lambda.IndexIteratorExpr
+    | gtir_to_sdfg_lambda.MemletExpr
+]:
     """
     Helper method to visit an expression passed as argument to a field operator
     and create the local view for the field argument.
@@ -78,6 +86,19 @@ def parse_fieldop_arg(
         )
         return gtir_to_sdfg_lambda.MemletExpr(
             arg_expr.field, field_type, arg_expr.get_memlet_subset(ctx.sdfg)
+        )
+
+    if cpm.is_call_to(node, "index") and not by_value:
+        assert isinstance(node.type, ts.FieldType) and isinstance(node.type.dtype, ts.ScalarType)
+        domain_dims = [domain_range.dim for domain_range in domain]
+        domain_indices = gtir_domain.get_element_subset(domain_dims, origin=None).min_element()
+        return gtir_to_sdfg_lambda.IndexIteratorExpr(
+            dim=node.type.dims[0],
+            gt_dtype=node.type.dtype,
+            indices={
+                dim: gtir_to_sdfg_lambda.SymbolExpr(index, gtir_to_sdfg_types.INDEX_DTYPE)
+                for dim, index in zip(domain_dims, domain_indices, strict=True)
+            },
         )
 
     arg = sdfg_builder.visit(node, ctx=ctx)
