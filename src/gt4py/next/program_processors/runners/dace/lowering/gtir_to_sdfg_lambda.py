@@ -770,7 +770,7 @@ class LambdaToDataflow(eve.NodeVisitor):
         elif isinstance(arg, IteratorExpr):
             arg_desc = arg.field.desc(self.sdfg)
             if deref_on_input_memlet and all(
-                isinstance(arg.indices[dim], SymbolExpr) for dim, _ in arg.field_domain
+                isinstance(arg.indices.get(dim), SymbolExpr) for dim, _ in arg.field_domain
             ):
                 # If the iterator is just dereferenced inside the branch state,
                 # we can access the array outside the nested SDFG and pass the
