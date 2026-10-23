@@ -166,11 +166,11 @@ def test_gtfn_file_cache():
     compilable_program = _make_compilable_program(_make_cartesian_program(), offset_provider={})
     cached_gtfn_translation_step = gtfn.make_gtfn_compile_workflow(
         gtfn.GTFNConfig(cached_translation=True)
-    ).translation
+    ).source
 
     bare_gtfn_translation_step = gtfn.make_gtfn_compile_workflow(
         gtfn.GTFNConfig(cached_translation=False)
-    ).translation
+    ).source
 
     cache_key = cached_gtfn_translation_step.cache_key(compilable_program)
 

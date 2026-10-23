@@ -122,7 +122,7 @@ def uncached_dace_cpu():
     executor = gtx_dace.run_dace_cpu.executor
     return dataclasses.replace(
         gtx_dace.run_dace_cpu,
-        executor=dataclasses.replace(executor, translation=executor.translation.step),
+        executor=dataclasses.replace(executor, source=executor.source.step),
     )
 
 
