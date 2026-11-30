@@ -84,7 +84,7 @@ class Dimension:
         return NamedIndex(self, val)
 
     def __add__(self, offset: int | float) -> Connectivity:
-        return connectivity_for_cartesian_shift(self, _shift_distance(offset, self))
+        return connectivity_for_cartesian_shift(self, offset)
 
     def __sub__(self, offset: int | float) -> Connectivity:
         return self + (-offset)
@@ -1358,12 +1358,6 @@ def as_non_staggered(dim: Dimension) -> Dimension:
     return dim
 
 
-@functools.singledispatch
-def _shift_distance(offset: Any, dim: Dimension) -> int | float:
-    """The value of `offset`, the distance of a shift along `dim`; array libraries register theirs."""
-    return offset
-
-
 def connectivity_for_cartesian_shift(dim: Dimension, offset: int | float) -> CartesianConnectivity:
     """
     Build the connectivity that shifts `dim` by `offset`.
@@ -1378,7 +1372,7 @@ def connectivity_for_cartesian_shift(dim: Dimension, offset: int | float) -> Car
     staggered dimension does not, e.g. `I + 0.5` maps `I(i)` to `IHalf(i+1)` (position `i+½`) while
     `IHalf + 0.5` maps `IHalf(i)` to `I(i)`.
     """
-    integral_offset, staggered_offset = divmod(offset, 1)
+    integral_offset, staggered_offset = offset // 1, offset % 1
     if staggered_offset == 0.5:
         if not is_staggered(dim):
             integral_offset += 1
