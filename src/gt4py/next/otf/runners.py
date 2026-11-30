@@ -45,6 +45,8 @@ class CompilationTask:
     executor: Callable[[Any], stages.CompilationArtifact]
     #: Reason this task is known not to be shippable to another process, if any.
     no_offload_reason: str | None = None
+    #: Returns the artifact of an already completed build without building, or None.
+    lookup: Callable[[], stages.CompilationArtifact | None] | None = None
 
     def compile(self, with_refs: bool = False) -> stages.CompilationArtifact:
         return self.executor(self.construct_compilable(with_refs))
