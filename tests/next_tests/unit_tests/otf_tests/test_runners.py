@@ -123,19 +123,32 @@ class _LookupExecutor:
         return ("looked up", compilable)
 
 
-def test_make_compilation_task_probes_executor_lookup():
+def test_make_compilation_task_probes_executor_lookup_as_worker():
+    Vertex = gtx.Dimension("Vertex")
+    Edge = gtx.Dimension("Edge")
+    V2EDim = gtx.Dimension("V2E", kind=gtx.DimensionKind.LOCAL)
+    conn = gtx.as_connectivity([Vertex, V2EDim], Edge, np.array([[0, 1], [1, 2], [2, 0]]))
+    compile_time_args = dataclasses.replace(
+        arguments.CompileTimeArgs.empty(), offset_provider={"V2E": conn}
+    )
     backend = next_backend.Backend(
         name="test_backend",
         executor=_LookupExecutor(),
         allocator=None,
-        transforms=lambda inp: ("lowered", inp.data),
+        transforms=lambda inp: inp,
     )
 
     task = compilation_tasks.make_compilation_task(
-        backend, definition_stage="definition", compile_time_args=arguments.CompileTimeArgs.empty()
+        backend, definition_stage="definition", compile_time_args=compile_time_args
     )
 
-    assert task.lookup() == ("looked up", ("lowered", "definition"))
+    tag, probed = task.lookup()
+    assert tag == "looked up"
+    assert probed.data == "definition"
+    probed_conn = probed.args.offset_provider["V2E"]
+    assert probed_conn is not conn
+    assert type(probed_conn.ndarray) is np.ndarray
+    assert np.array_equal(probed_conn.asnumpy(), conn.asnumpy())
 
 
 def test_make_compilation_task_without_executor_lookup():

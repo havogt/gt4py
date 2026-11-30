@@ -18,9 +18,9 @@ decomposed for offloading at all, and what may cross the process boundary
 from __future__ import annotations
 
 import dataclasses
-import functools
 import os
 import pathlib
+import pickle
 import tempfile
 import weakref
 from typing import Any, Callable
@@ -176,10 +176,19 @@ def make_compilation_task(
             ),
         )
 
-    lookup = getattr(backend.executor, "lookup", None)
+    lookup_as_worker: Callable[[], stages.CompilationArtifact | None] | None = None
+    if (executor_lookup := getattr(backend.executor, "lookup", None)) is not None:
+
+        def lookup_as_worker() -> stages.CompilationArtifact | None:
+            # The persistent translation key hashes the connectivity buffers, which a
+            # process worker receives as host numpy arrays rather than the caller's (device)
+            # arrays: probe with the compilable exactly as a worker sees it, so that
+            # entries written by workers are found.
+            return executor_lookup(pickle.loads(pickle.dumps(construct_compilable(True))))
+
     return runners.CompilationTask(
         name=name,
         construct_compilable=construct_compilable,
         executor=backend.executor,
-        lookup=functools.partial(lookup, compilable) if lookup is not None else None,
+        lookup=lookup_as_worker,
     )
