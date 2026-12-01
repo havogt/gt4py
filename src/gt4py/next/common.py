@@ -1372,7 +1372,7 @@ def connectivity_for_cartesian_shift(dim: Dimension, offset: int | float) -> Car
     staggered dimension does not, e.g. `I + 0.5` maps `I(i)` to `IHalf(i+1)` (position `i+½`) while
     `IHalf + 0.5` maps `IHalf(i)` to `I(i)`.
     """
-    integral_offset, staggered_offset = divmod(offset, 1)
+    integral_offset, staggered_offset = offset // 1, offset % 1
     if staggered_offset == 0.5:
         if not is_staggered(dim):
             integral_offset += 1
