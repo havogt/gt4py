@@ -179,6 +179,20 @@ def _parse_gt_param(
                                 sdfg_arglist=sdfg_arglist,
                             )
                 _update_sdfg_array_strides(code, sdfg_arglist, arg, sdfg_arg_desc, sdfg_arg_index)
+                block_stride = gtx_dace_args.block_stride_symbol(param_name)
+                if block_stride.name in sdfg_arglist:
+                    code.append(f"assert len({arg}.__gt_buffer_info__.elem_strides) == 3")
+                    _parse_gt_param(
+                        param_name=block_stride.name,
+                        param_type=gtx_dace_args.as_itir_type(block_stride.dtype),
+                        arg=f"{arg}.__gt_buffer_info__.elem_strides[2]",
+                        code=code,
+                        sdfg_arglist=sdfg_arglist,
+                    )
+                else:
+                    code.append(
+                        f"assert len({arg}.__gt_buffer_info__.elem_strides) == {len(param_type.dims)}"
+                    )
 
         elif isinstance(param_type, ts.ScalarType):
             assert isinstance(sdfg_arg_desc, dace.data.Scalar)

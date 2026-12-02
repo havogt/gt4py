@@ -136,10 +136,11 @@ class _CompilableGTEntryPointMixin(Generic[ffront_stages.DSLDefinitionT]):
         return self._make_compiled_programs_pool(
             static_params=self.compilation_options.static_params or (),
             static_domains=self.compilation_options.static_domains,
+            blocked_fields=self.compilation_options.blocked_fields,
         )
 
     def _make_compiled_programs_pool(
-        self, static_params: Sequence[str], static_domains: bool
+        self, static_params: Sequence[str], static_domains: bool, blocked_fields: bool = False
     ) -> compiled_program.CompiledProgramsPool:
         if self.backend is None or self.backend == eve.NOTHING:
             raise RuntimeError("Cannot compile a program without backend.")
@@ -161,6 +162,11 @@ class _CompilableGTEntryPointMixin(Generic[ffront_stages.DSLDefinitionT]):
 
         if static_domains:
             argument_descriptor_mapping[arguments.FieldDomainDescriptor] = (
+                _field_domain_descriptor_mapping_from_func_type(program_type.definition)
+            )
+
+        if blocked_fields:
+            argument_descriptor_mapping[arguments.FieldLayoutDescriptor] = (
                 _field_domain_descriptor_mapping_from_func_type(program_type.definition)
             )
 
@@ -196,6 +202,7 @@ class _CompilableGTEntryPointMixin(Generic[ffront_stages.DSLDefinitionT]):
             self.__dict__["_compiled_programs"] = self._make_compiled_programs_pool(
                 static_params=tuple(static_args.keys()),
                 static_domains=self.compilation_options.static_domains,
+                blocked_fields=self.compilation_options.blocked_fields,
             )
 
         # TODO(havogt): explicitly check that the offset provider contains all connectivities

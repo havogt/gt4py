@@ -14,12 +14,12 @@ from typing import Any, Final, Literal, Optional
 import dace
 
 from gt4py._core import definitions as core_defs
-from gt4py.next import common
+from gt4py.next import common, utils as gtx_utils
 from gt4py.next.instrumentation import metrics
 from gt4py.next.iterator import ir as itir, transforms as itir_transforms
 from gt4py.next.iterator.ir_utils import misc as ir_misc
 from gt4py.next.iterator.transforms import scan_fusion as gtx_scan_fusion
-from gt4py.next.otf import artifacts, stages, workflow
+from gt4py.next.otf import arguments, artifacts, stages, workflow
 from gt4py.next.otf.binding import interface
 from gt4py.next.program_processors.runners.dace import (
     lowering as gtx_dace_lowering,
@@ -385,6 +385,24 @@ def _preprocess_program(
     return ir
 
 
+def _blocked_fields(args: arguments.CompileTimeArgs) -> dict[str, int]:
+    """Block size of each blocked field argument, from the `FieldLayoutDescriptor`s."""
+    context = args.argument_descriptor_contexts.get(arguments.FieldLayoutDescriptor, {})
+    blocked = {}
+    for name, descriptor in context.items():
+        if isinstance(descriptor, arguments.FieldLayoutDescriptor):
+            if descriptor.block_size is not None:
+                blocked[name] = descriptor.block_size
+        elif isinstance(descriptor, tuple) and any(
+            isinstance(d, arguments.FieldLayoutDescriptor) and d.block_size is not None
+            for d in gtx_utils.flatten_nested_tuple(descriptor)
+        ):
+            raise NotImplementedError(
+                f"Blocked fields in tuple argument '{name}' are not supported."
+            )
+    return blocked
+
+
 @dataclasses.dataclass(frozen=True)
 class DaCeTranslator(
     workflow.ChainableWorkflowMixin[
@@ -437,6 +455,7 @@ class DaCeTranslator(
         ir: itir.Program,
         offset_provider: common.OffsetProvider,
         column_axis: Optional[common.Dimension],
+        blocked_fields: Optional[dict[str, int]] = None,
     ) -> dace.SDFG:
         offset_provider_type = common.offset_provider_to_type(offset_provider)
         on_gpu = self.device_type != core_defs.DeviceType.CPU
@@ -498,6 +517,11 @@ class DaCeTranslator(
                 sdfg, constant_symbols, validate=True
             )
 
+        if blocked_fields:
+            if on_gpu:
+                raise NotImplementedError("Blocked fields are only supported on CPU.")
+            gtx_transformations.gt_apply_blocked_layout(sdfg, blocked_fields)
+
         if self.async_sdfg_call:
             make_sdfg_call_async(sdfg, on_gpu)
         else:
@@ -519,6 +543,7 @@ class DaCeTranslator(
             program,
             inp.args.offset_provider,  # TODO(havogt): should be offset_provider_type once the transformation don't require run-time info
             inp.args.column_axis,
+            blocked_fields=_blocked_fields(inp.args),
         )
 
         arg_types = inp.args.args

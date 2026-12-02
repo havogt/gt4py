@@ -738,6 +738,14 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
                             strict=True,
                         )
                     )
+                if layout_exprs := (self.argument_descriptor_mapping or {}).get(
+                    arguments.FieldLayoutDescriptor
+                ):
+                    # ahead-of-time variants are compiled for ordinary (non-blocked) fields
+                    argument_descriptors[arguments.FieldLayoutDescriptor] = {
+                        expr: arguments.FieldLayoutDescriptor(block_size=None)
+                        for expr in layout_exprs
+                    }
                 self._compile_variant(
                     argument_descriptors=argument_descriptors,
                     offset_provider=offset_provider,

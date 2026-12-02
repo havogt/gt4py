@@ -37,7 +37,16 @@ from .common import (
     is_staggered,
     unit_range,
 )
-from .constructors import FieldConstructor, as_connectivity, as_field, empty, full, ones, zeros
+from .constructors import (
+    FieldConstructor,
+    as_blocked_field,
+    as_connectivity,
+    as_field,
+    empty,
+    full,
+    ones,
+    zeros,
+)
 
 # for their side effects: the field implementation, and the `ArrayOps` and pytrees of the
 # installed array libraries
@@ -136,6 +145,7 @@ __all__ = [  # noqa: RUF022 [unsorted-dunder-all]
     "zeros",
     "ones",
     "full",
+    "as_blocked_field",
     "as_field",
     "as_connectivity",
     # from ffront

@@ -1247,3 +1247,39 @@ def _compute_slice(
         return rng - domain.ranges[pos].start
     else:
         raise ValueError(f"Can only use integer or UnitRange ranges, provided type: '{type(rng)}'.")
+
+
+@dataclasses.dataclass(frozen=True)
+class BlockedNdArrayField(NdArrayField):
+    """
+    Field over `(H, K)` stored in blocks of `P` horizontal points, as ICON's nproma layout.
+
+    The buffer has shape `(P, nlev, nblk)`: element `(h, k)` (relative to the domain start) is
+    `ndarray[h % P, k, h // P]`. Only compiled backends that support the layout can operate on it.
+    """
+
+    @property
+    def __gt_block_size__(self) -> int:
+        return self._ndarray.shape[0]
+
+    def asnumpy(self) -> np.ndarray:
+        blocked = array_ops.of(self._ndarray).to_numpy(self._ndarray)
+        n_h, n_k = (len(r) for r in self.domain.ranges)
+        return np.ascontiguousarray(blocked.transpose(2, 0, 1).reshape(-1, n_k)[:n_h])
+
+
+def _blocked_unsupported(self: BlockedNdArrayField, *args: Any, **kwargs: Any) -> Never:
+    raise NotImplementedError(
+        "Embedded operations on blocked fields are not supported; use 'asnumpy()' or a compiled backend."
+    )
+
+
+for _name in (
+    "premap", "restrict", "__getitem__", "__setitem__", "__call__", "as_scalar",
+    "__abs__", "__neg__", "__add__", "__radd__", "__pos__", "__sub__", "__rsub__", "__mul__",
+    "__rmul__", "__truediv__", "__rtruediv__", "__floordiv__", "__rfloordiv__", "__pow__",
+    "__mod__", "__rmod__", "__ne__", "__eq__", "__gt__", "__ge__", "__lt__", "__le__", "__and__",
+    "__rand__", "__or__", "__ror__", "__xor__", "__rxor__", "__invert__",
+):  # fmt: skip
+    setattr(BlockedNdArrayField, _name, _blocked_unsupported)
+del _name

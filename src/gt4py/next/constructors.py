@@ -605,6 +605,32 @@ def as_field(
 
 
 @eve.utils.with_fluid_partial
+def as_blocked_field(
+    domain: common.DomainLike, data: core_defs.NDArrayObject
+) -> nd_array_field.BlockedNdArrayField:
+    """Wrap a blocked buffer `(P, nlev, nblk)` (ICON's nproma layout) as a field over `(H, K)` without copying.
+
+    Element `(h, k)` of the field, counted from the domain start, is `data[h % P, k, h // P]`.
+    The buffer must have unit stride in its first dimension.
+    """
+    domain = common.domain(domain)
+    if len(domain) != 2 or domain.dims[0].kind != common.DimensionKind.HORIZONTAL:
+        raise ValueError(
+            f"A blocked field needs a domain '(horizontal, vertical)', got '{domain}'."
+        )
+    if data.ndim != 3:
+        raise ValueError(f"A blocked buffer has shape '(P, nlev, nblk)', got shape '{data.shape}'.")
+    block_size, n_lev, n_blk = data.shape
+    n_h, n_k = (len(r) for r in domain.ranges)
+    if not (n_h <= block_size * n_blk and n_k == n_lev):
+        raise ValueError(
+            f"Domain '{domain}' does not fit a blocked buffer of shape '{data.shape}'."
+        )
+    if data.strides[0] != data.itemsize:
+        raise ValueError("A blocked buffer must have unit stride in its first dimension.")
+    return nd_array_field.BlockedNdArrayField(domain, data)
+
+
 def as_connectivity(
     domain: common.DomainLike | Sequence[common.Dimension],
     codomain: common.Dimension,

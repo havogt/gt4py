@@ -62,6 +62,11 @@ def get_array_stride_symbols(
     return array_symbols
 
 
+class _StridesView:
+    def __init__(self, strides: tuple[int, ...], itemsize: int) -> None:
+        self.strides, self.itemsize = strides, itemsize
+
+
 def _convert_arg(arg: Any) -> tuple[Any, Optional[gtx_common.Domain]]:
     if (domain := getattr(arg, "domain", None)) is None:
         return arg, None
@@ -80,7 +85,22 @@ def _get_args(sdfg: dace.SDFG, args: Sequence[Any]) -> dict[str, Any]:
         call_args[name] = call_arg
         if domain is not None:
             range_symbols |= get_field_domain_symbols(name, domain)
-            stride_symbols |= get_array_stride_symbols(sdfg.arrays[name], call_arg)
+            block_stride = gtx_dace_args.block_stride_symbol(name)
+            if block_stride.name in sdfg.symbols:
+                # blocked layout: the buffer is `(P, nlev, nblk)`, the SDFG array `(H, K)`
+                # with strides `(1, P)` plus the block stride
+                if call_arg.ndim != 3:
+                    raise TypeError(f"Argument '{name}' must be a blocked field.")
+                itemsize = call_arg.itemsize
+                stride_symbols |= get_array_stride_symbols(
+                    sdfg.arrays[name],
+                    _StridesView(call_arg.strides[:2], itemsize),  # type: ignore[arg-type]
+                )
+                stride_symbols[block_stride.name] = call_arg.strides[2] // itemsize
+            else:
+                if call_arg.ndim != len(domain.dims):
+                    raise TypeError(f"Argument '{name}' must not be a blocked field.")
+                stride_symbols |= get_array_stride_symbols(sdfg.arrays[name], call_arg)
     # sanity check in case range symbols are passed as explicit program arguments
     assert all(
         call_arg == range_symbols[param]

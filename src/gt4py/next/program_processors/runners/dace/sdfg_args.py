@@ -116,6 +116,11 @@ def _range_symbol_name(field_name: str, axis: str) -> str:
     return gtir_python_codegen.get_source(field_range)
 
 
+def block_stride_symbol(field_name: str) -> dace.symbol:
+    """Format name of the block stride symbol of a field in blocked layout."""
+    return dace.symbol(f"__{field_name}_block_stride", FIELD_SYMBOL_DTYPE)
+
+
 def range_start_symbol(field_name: str, dim: gtx_common.Dimension) -> dace.symbol:
     """Format name of the start symbol for domain range."""
     name = f"{_range_symbol_name(field_name, dim.value)}_0"

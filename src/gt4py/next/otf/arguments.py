@@ -112,6 +112,30 @@ class FieldDomainDescriptor(ArgStaticDescriptor):
 
 
 @dataclasses.dataclass(frozen=True)
+class FieldLayoutDescriptor(ArgStaticDescriptor):
+    """Block size of a field argument stored in ICON's nproma layout, `None` for an ordinary field."""
+
+    block_size: Optional[int]
+
+    def validate(self, name: str, type_: ts.TypeSpec) -> None:
+        if self.block_size is None:
+            return
+        if not (
+            isinstance(type_, ts.FieldType)
+            and len(type_.dims) == 2
+            and type_.dims[0].kind == common.DimensionKind.HORIZONTAL
+        ):
+            raise errors.DSLTypeError(
+                message=f"Blocked argument '{name}' must be a field over (horizontal, vertical), got '{type_}'.",
+                location=None,
+            )
+
+    @classmethod
+    def attribute_extractor_exprs(cls, arg_expr: str) -> dict[str, str]:
+        return {"block_size": f"getattr({arg_expr}, '__gt_block_size__', None)"}
+
+
+@dataclasses.dataclass(frozen=True)
 class JITArgs:
     """Concrete (runtime) arguments to a GTX program in a format that can be passed into the toolchain."""
 

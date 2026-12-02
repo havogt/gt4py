@@ -14,12 +14,12 @@ from typing import Any, Final, Optional
 import numpy as np
 
 from gt4py._core import definitions as core_defs
-from gt4py.next import common
+from gt4py.next import common, utils as gtx_utils
 from gt4py.next.ffront import fbuiltins
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import misc as ir_misc
 from gt4py.next.iterator.transforms import pass_manager
-from gt4py.next.otf import artifacts, stages, workflow
+from gt4py.next.otf import arguments, artifacts, stages, workflow
 from gt4py.next.otf.binding import cpp_interface, interface
 from gt4py.next.program_processors.codegens.gtfn.codegen import GTFNCodegen
 from gt4py.next.program_processors.codegens.gtfn.itir_to_gtfn_ir import GTFN_lowering
@@ -193,6 +193,13 @@ class GTFNTranslationStep(
     def __call__(self, inp: stages.CompilableProgramDef) -> GTFNProgramSource:
         """Generate GTFN C++ code from the ITIR definition."""
         program: itir.Program = inp.data
+        layouts = inp.args.argument_descriptor_contexts.get(arguments.FieldLayoutDescriptor, {})
+        if any(
+            isinstance(d, arguments.FieldLayoutDescriptor) and d.block_size is not None
+            for v in layouts.values()
+            for d in (gtx_utils.flatten_nested_tuple(v) if isinstance(v, tuple) else (v,))
+        ):
+            raise NotImplementedError("The gtfn backend does not support blocked fields.")
 
         # handle regular parameters and arguments of the program (i.e. what the user defined in
         #  the program)

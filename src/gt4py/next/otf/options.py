@@ -17,6 +17,7 @@ class CompilationOptionsArgs(TypedDict, total=False):
     static_params: Sequence[str]
     connectivities: common.OffsetProvider
     static_domains: bool
+    blocked_fields: bool
 
 
 @dataclasses.dataclass(frozen=True)
@@ -38,6 +39,10 @@ class CompilationOptions:
     connectivities: common.OffsetProvider | None = None
 
     static_domains: bool = False
+
+    #: Select the compiled variant also by the block size of each field argument, see
+    #: `as_blocked_field`. Blocked variants are compiled on first use (needs `enable_jit`).
+    blocked_fields: bool = False
 
 
 assert CompilationOptionsArgs.__annotations__.keys() == CompilationOptions.__annotations__.keys()
