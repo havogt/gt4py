@@ -30,7 +30,9 @@ _cb_offset_provider: Final[str] = "offset_provider"
 
 
 def _update_sdfg_array_ptr(code: codegen.TextBlock, arg: str, sdfg_arg_index: int) -> None:
-    code.append(f"assert field_utils.verify_device_field_type({arg}, {_cb_device})")
+    code.append(
+        f"assert field_utils.verify_device_field_type({arg}, {_cb_device}), 'device of {arg}'"
+    )
     code.append(f"assert isinstance({_cb_sdfg_call_args}[{sdfg_arg_index}], ctypes.c_void_p)")
     code.append(f"{_cb_sdfg_call_args}[{sdfg_arg_index}].value = {arg}.__gt_buffer_info__.data_ptr")
 
@@ -47,7 +49,7 @@ def _update_sdfg_array_strides(
         if gtx_dace_utils.is_compile_time_size(array_stride):
             # The array stride is set to constant value in this dimension.
             code.append(
-                f"assert {_cb_sdfg_argtypes}[{sdfg_arg_index}].strides[{i}] == {arg_stride}"
+                f"assert {_cb_sdfg_argtypes}[{sdfg_arg_index}].strides[{i}] == {arg_stride}, ('stride {i} of {arg}', {_cb_sdfg_argtypes}[{sdfg_arg_index}].strides[{i}], {arg_stride})"
             )
         else:
             # The strides of a global array are defined by a sequence of SDFG symbols.
@@ -161,7 +163,7 @@ def _parse_gt_param(
                     if gtx_dace_utils.is_compile_time_size(array_size):
                         # The array shape in this dimension is set at compile-time.
                         code.append(
-                            f"assert {_cb_sdfg_argtypes}[{sdfg_arg_index}].shape[{i}] == {arg}.__gt_buffer_info__.shape[{i}]"
+                            f"assert {_cb_sdfg_argtypes}[{sdfg_arg_index}].shape[{i}] == {arg}.__gt_buffer_info__.shape[{i}], ('shape {i} of {param_name}', {_cb_sdfg_argtypes}[{sdfg_arg_index}].shape[{i}], {arg}.__gt_buffer_info__.shape)"
                         )
                     else:
                         # The array shape is defined as a sequence of expressions
@@ -181,7 +183,9 @@ def _parse_gt_param(
                 _update_sdfg_array_strides(code, sdfg_arglist, arg, sdfg_arg_desc, sdfg_arg_index)
                 block_stride = gtx_dace_args.block_stride_symbol(param_name)
                 if block_stride.name in sdfg_arglist:
-                    code.append(f"assert len({arg}.__gt_buffer_info__.elem_strides) == 3")
+                    code.append(
+                        f"assert len({arg}.__gt_buffer_info__.elem_strides) == 3, '{param_name} must be a blocked field'"
+                    )
                     _parse_gt_param(
                         param_name=block_stride.name,
                         param_type=gtx_dace_args.as_itir_type(block_stride.dtype),
@@ -191,7 +195,7 @@ def _parse_gt_param(
                     )
                 else:
                     code.append(
-                        f"assert len({arg}.__gt_buffer_info__.elem_strides) == {len(param_type.dims)}"
+                        f"assert len({arg}.__gt_buffer_info__.elem_strides) == {len(param_type.dims)}, '{param_name} must not be a blocked field'"
                     )
 
         elif isinstance(param_type, ts.ScalarType):
