@@ -22,6 +22,7 @@ import dace
 import sympy
 from dace import subsets as dace_subsets
 from dace.sdfg import nodes as dace_nodes
+from dace.transformation import dataflow as dace_dataflow
 
 from gt4py.next.program_processors.runners.dace import sdfg_args as gtx_dace_args
 
@@ -106,6 +107,28 @@ def _rewrite_tasklet(
     tasklet.code = dace.properties.CodeBlock(ast.unparse(tree), dace.dtypes.Language.Python)
 
 
+def _range_copies_to_maps(sdfg: dace.SDFG, name: str) -> None:
+    """Turn copies of a horizontal range into or out of the blocked array into maps."""
+    for state in sdfg.states():
+        pairs = []
+        for edge in state.edges():
+            src, dst, memlet = edge.src, edge.dst, edge.data
+            if not (
+                isinstance(src, dace_nodes.AccessNode)
+                and isinstance(dst, dace_nodes.AccessNode)
+                and name in (src.data, dst.data)
+                and not memlet.is_empty()
+            ):
+                continue
+            own = memlet.subset if memlet.data == name else memlet.other_subset
+            if own is None or not _is_h_point(own):
+                pairs.append((src, dst))
+        for src, dst in dict.fromkeys(pairs):
+            dace_dataflow.CopyToMap.apply_to(
+                sdfg, options={"ignore_strides": True}, a=src, b=dst, save=False
+            )
+
+
 def _rewrite_sdfg(
     sdfg: dace.SDFG,
     name: str,
@@ -125,6 +148,8 @@ def _rewrite_sdfg(
         if name in ise.data.read_symbols() or name in ise.data.free_symbols:
             raise NotImplementedError(f"Blocked field '{name}' read on an interstate edge.")
 
+    _range_copies_to_maps(sdfg, name)
+
     for state in sdfg.states():
         for edge in list(state.edges()):
             memlet = edge.data
@@ -133,10 +158,14 @@ def _rewrite_sdfg(
             src_is = isinstance(edge.src, dace_nodes.AccessNode) and edge.src.data == name
             dst_is = isinstance(edge.dst, dace_nodes.AccessNode) and edge.dst.data == name
             if memlet.data != name:
-                if (src_is or dst_is) and memlet.other_subset is not None:
-                    raise NotImplementedError(
-                        f"Copy into or from blocked field '{name}' in state '{state}'."
-                    )
+                if src_is or dst_is:
+                    # copy whose subset describes the other array, `other_subset` this one
+                    other = memlet.other_subset
+                    if other is None or not _is_h_point(other):
+                        raise NotImplementedError(
+                            f"Copy into or from blocked field '{name}' in state '{state}'."
+                        )
+                    memlet.other_subset = _point_h(other, block_size, block_stride)
                 continue
             subset = memlet.subset
             assert isinstance(subset, dace_subsets.Range)
@@ -179,8 +208,8 @@ def _rewrite_sdfg(
                     )
 
             elif isinstance(src, dace_nodes.AccessNode) and isinstance(dst, dace_nodes.AccessNode):
-                if memlet.other_subset is not None and src_is and dst_is:
-                    raise NotImplementedError(f"Copy between blocked fields '{name}'.")
+                if src_is and dst_is:
+                    raise NotImplementedError(f"Copy within blocked field '{name}'.")
                 if not _is_h_point(subset):
                     raise NotImplementedError(
                         f"Copy of a horizontal range of blocked field '{name}' in state '{state}'."
