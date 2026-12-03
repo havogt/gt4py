@@ -24,7 +24,7 @@ import numpy as np
 from numpy import typing as npt
 
 from gt4py._core import definitions as core_defs
-from gt4py.next import common, utils
+from gt4py.next import async_dispatch, common, utils
 from gt4py.next.embedded import (
     array_ops,
     common as embedded_common,
@@ -163,7 +163,7 @@ class NdArrayField(common.MutableField[common.DimsT, core_defs.ScalarT]):
         Cached for performance reasons. Assignments into fields of immutable
         array libraries (e.g. JAX) replace the backing ndarray and refresh a cached value.
         """
-        return array_ops.of(self._ndarray).buffer_info(self.ndarray)
+        return array_ops.of(self._ndarray).buffer_info(self._ndarray)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -183,9 +183,11 @@ class NdArrayField(common.MutableField[common.DimsT, core_defs.ScalarT]):
 
     @property
     def ndarray(self) -> core_defs.NDArrayObject:
+        async_dispatch.synchronize()
         return self._ndarray
 
     def asnumpy(self) -> np.ndarray:
+        async_dispatch.synchronize()
         return array_ops.of(self._ndarray).to_numpy(self._ndarray)
 
     def as_scalar(self) -> core_defs.ScalarT:
@@ -193,6 +195,7 @@ class NdArrayField(common.MutableField[common.DimsT, core_defs.ScalarT]):
             raise ValueError(
                 f"'as_scalar' is only valid on 0-dimensional 'Field's, got a {self.domain.ndim}-dimensional 'Field'."
             )
+        async_dispatch.synchronize()
         return array_ops.of(self._ndarray).scalar(self._ndarray)
 
     def premap(
@@ -340,6 +343,7 @@ class NdArrayField(common.MutableField[common.DimsT, core_defs.ScalarT]):
         value: common.Field | core_defs.ScalarT,
     ) -> None:
         target_domain, target_slice = self._slice(index, for_assignment=True)
+        async_dispatch.synchronize()
 
         assigned: core_defs.NDArrayObject | core_defs.Scalar | np.generic
         if isinstance(value, common.Field):
@@ -487,6 +491,11 @@ class NdArrayConnectivityField(
         repr=False,
         metadata=utils.gt4py_metadata(fingerprint=False),
     )
+
+    @property
+    def ndarray(self) -> core_defs.NDArrayObject:  # type: ignore[override]  # bare annotation in the base
+        # Compiled programs never write connectivities, so reading one needs no synchronization.
+        return self._ndarray
 
     @classmethod
     def from_array(  # type: ignore[override]
@@ -1263,6 +1272,7 @@ class BlockedNdArrayField(NdArrayField):
         return self._ndarray.shape[0]
 
     def asnumpy(self) -> np.ndarray:
+        async_dispatch.synchronize()
         blocked = array_ops.of(self._ndarray).to_numpy(self._ndarray)
         n_h, n_k = (len(r) for r in self.domain.ranges)
         return np.ascontiguousarray(blocked.transpose(2, 0, 1).reshape(-1, n_k)[:n_h])

@@ -8,13 +8,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import functools
 from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
 from gt4py._core import definitions as core_defs
-from gt4py.next import common as gtx_common, utils as gtx_utils
+from gt4py.next import async_dispatch, common as gtx_common, config, utils as gtx_utils
 from gt4py.next.instrumentation import metrics
 from gt4py.next.program_processors.runners.dace import sdfg_callable
 from gt4py.next.program_processors.runners.dace.workflow import common as gtx_wfdcommon
@@ -23,6 +24,12 @@ from gt4py.next.program_processors.runners.dace.workflow import common as gtx_wf
 if TYPE_CHECKING:
     # Type-only: a top-level import would cycle with ``compilation``.
     from gt4py.next.program_processors.runners.dace.workflow.compilation import CompiledDaceProgram
+
+
+def _queued_fast_call(
+    sdfg_program: Any, argv: Sequence[Any], init_argv: Sequence[Any], _keep_alive: Any
+) -> None:
+    sdfg_program.fast_call(argv, init_argv, do_gpu_check=False)
 
 
 class DaCeDecoratedProgram:
@@ -43,6 +50,7 @@ class DaCeDecoratedProgram:
         device_type: core_defs.DeviceType = core_defs.DeviceType.CPU,
     ) -> None:
         self._fun = fun
+        self._run_async = config.ASYNC_CPU_DISPATCH and device_type == core_defs.DeviceType.CPU
         # Retrieve metrics level from GT4Py environment variable.
         self._collect_time = metrics.is_level_enabled(metrics.PERFORMANCE)
         self._collect_time_arg = np.array(
@@ -87,6 +95,25 @@ class DaCeDecoratedProgram:
             }
             self._fun.construct_arguments(**this_call_args)
 
+        if self._run_async and not self._collect_time:
+            argv = self._fun.csdfg_argv
+            assert argv is not None and self._fun.csdfg_init_argv is not None
+            # The argument vector is updated in place by the next call, so the queued call gets
+            # its own pointer objects. It holds only raw pointers, so `args` keeps the buffers alive.
+            frozen_argv = [
+                ctypes.c_void_p(a.value) if type(a) is ctypes.c_void_p else a for a in argv
+            ]
+            async_dispatch.submit(
+                _queued_fast_call,
+                self._fun.sdfg_program,
+                frozen_argv,
+                self._fun.csdfg_init_argv,
+                (args, offset_provider),
+            )
+            return
+
+        if self._collect_time:
+            async_dispatch.synchronize()
         # Perform the call to the SDFG.
         self._fun.fast_call()
 
