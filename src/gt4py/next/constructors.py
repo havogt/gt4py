@@ -626,6 +626,8 @@ def as_blocked_field(
         raise ValueError(
             f"Domain '{domain}' does not fit a blocked buffer of shape '{data.shape}'."
         )
+    if domain.ranges[0].start != 0:
+        raise ValueError(f"A blocked field must start at horizontal index 0, got '{domain}'.")
     if data.strides[0] != data.itemsize:
         raise ValueError("A blocked buffer must have unit stride in its first dimension.")
     return nd_array_field.BlockedNdArrayField(domain, data)

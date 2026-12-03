@@ -25,27 +25,109 @@ from dace.sdfg import nodes as dace_nodes
 from dace.transformation import dataflow as dace_dataflow
 
 from gt4py.next.program_processors.runners.dace import sdfg_args as gtx_dace_args
+from gt4py.next.program_processors.runners.dace.transformations import simplify as gtx_simplify
 
 
 def gt_apply_blocked_layout(sdfg: dace.SDFG, blocked_fields: Mapping[str, int]) -> None:
-    """Rewrite all accesses to the given field arguments (name -> block size) for the blocked layout."""
-    for name, block_size in blocked_fields.items():
-        if name not in sdfg.arrays:
-            continue  # unused argument
+    """Rewrite all accesses to the given field arguments (name -> block size) for the blocked layout.
+
+    Top-level maps that access a blocked field at their horizontal index are first tiled in
+    blocks of the block size, aligned to the blocks of the field, so that these accesses are
+    affine in the horizontal index inside a block. Blocked fields have zero domain origin.
+    """
+    blocked = {name: p for name, p in blocked_fields.items() if name in sdfg.arrays}
+    origin_symbols = {
+        str(sym): 0
+        for name in blocked
+        for sym in dace.symbolic.pystr_to_symbolic(sdfg.arrays[name].shape[0]).free_symbols
+        if str(sym).endswith("_range_0")
+    }
+    if origin_symbols:
+        gtx_simplify.gt_substitute_compiletime_symbols(sdfg, origin_symbols, validate=False)
+    if len(set(blocked.values())) == 1:
+        _tile_horizontal_maps(sdfg, blocked, next(iter(blocked.values())))
+    for name, block_size in blocked.items():
         desc = sdfg.arrays[name]
         assert not desc.transient and len(desc.shape) == 2
         block_stride = gtx_dace_args.block_stride_symbol(name)
         sdfg.add_symbol(block_stride.name, block_stride.dtype)
         _rewrite_sdfg(sdfg, name, block_size, block_stride)
+    for name in blocked_fields.keys() - blocked.keys():
+        # declared also for unused arguments: the bindings check the layout of every argument
+        block_stride = gtx_dace_args.block_stride_symbol(name)
+        sdfg.add_symbol(block_stride.name, block_stride.dtype)
     sdfg.validate()
 
 
+_TILE_PREFIX = "__blk"
+
+
+def _horizontal_param(map_entry: dace_nodes.MapEntry) -> str | None:
+    params = [p for p in map_entry.map.params if p.endswith("_gtx_horizontal")]
+    return params[0] if len(params) == 1 else None
+
+
+def _tile_horizontal_maps(sdfg: dace.SDFG, blocked: Mapping[str, int], block_size: int) -> None:
+    for state in sdfg.states():
+        for me in [
+            n
+            for n in state.nodes()
+            if isinstance(n, dace_nodes.MapEntry) and state.entry_node(n) is None
+        ]:
+            param = _horizontal_param(me)
+            if param is None:
+                continue
+            uses_blocked = any(
+                e.data.data in blocked
+                and isinstance(e.data.subset, dace_subsets.Range)
+                and _is_h_point(e.data.subset)
+                and str(e.data.subset.ranges[0][0]) == param
+                for e in state.scope_subgraph(me).edges()
+            )
+            if not uses_blocked:
+                continue
+            dim = me.map.params.index(param)
+            begin, end, step = me.map.range[dim]
+            assert step == 1
+            schedule = me.map.schedule
+            sm = dace_dataflow.StripMining()
+            sm.setup_match(
+                sdfg,
+                sdfg.cfg_id,
+                state.block_id,
+                {dace_dataflow.StripMining.map_entry: state.node_id(me)},
+                0,
+            )
+            sm.dim_idx = dim
+            sm.new_dim_prefix = _TILE_PREFIX
+            sm.tile_size = str(block_size)
+            sm.tile_stride = str(block_size)
+            sm.divides_evenly = False
+            sm.apply(state, sdfg)
+            outer = state.entry_node(me)
+            tile = dace.symbol(outer.map.params[0])
+            outer.map.range = dace_subsets.Range(
+                [(dace.symbolic.int_floor(begin, block_size) * block_size, end, block_size)]
+            )
+            new_ranges = list(me.map.range.ranges)
+            new_ranges[me.map.params.index(param)] = (
+                sympy.Max(tile, begin),
+                sympy.Min(tile + block_size - 1, end),
+                1,
+            )
+            me.map.range = dace_subsets.Range(new_ranges)
+            outer.map.schedule = schedule
+            me.map.schedule = dace.dtypes.ScheduleType.Sequential
+            me.map.collapse = 1
+
+
 def _spread(h: sympy.Expr, block_size: int, block_stride: dace.symbol) -> sympy.Expr:
-    return dace.symbolic.int_floor(h, block_size) * block_stride + sympy.Mod(h, block_size)
+    # `(h // P) * block_stride + h % P` for `h >= 0`, without a modulo
+    return dace.symbolic.int_floor(h, block_size) * (block_stride - block_size) + h
 
 
 def _spread_py(h: str, block_size: int, block_stride: dace.symbol) -> str:
-    return f"((({h}) // {block_size}) * {block_stride} + (({h}) % {block_size}))"
+    return f"((({h}) // {block_size}) * ({block_stride} - {block_size}) + ({h}))"
 
 
 def _full_h(subset: dace_subsets.Range, desc: dace.data.Array) -> dace_subsets.Range:
@@ -53,11 +135,35 @@ def _full_h(subset: dace_subsets.Range, desc: dace.data.Array) -> dace_subsets.R
 
 
 def _point_h(
-    subset: dace_subsets.Range, block_size: int, block_stride: dace.symbol
+    subset: dace_subsets.Range,
+    block_size: int,
+    block_stride: dace.symbol,
+    tile: dace.symbol | None = None,
 ) -> dace_subsets.Range:
     h = subset.ranges[0][0]
-    g = _spread(h, block_size, block_stride)
+    if tile is not None and isinstance(h, sympy.Symbol) and h.name.endswith("_gtx_horizontal"):
+        # inside a block of a tiled map: `tile` is the first index of the block
+        g = dace.symbolic.int_floor(tile, block_size) * block_stride + (h - tile)
+    else:
+        g = _spread(h, block_size, block_stride)
     return dace_subsets.Range([(g, g, 1), *subset.ranges[1:]])
+
+
+def _enclosing_tile(state: dace.SDFGState, node: dace_nodes.Node, param: str) -> dace.symbol | None:
+    """The tile symbol of the tiled map that defines horizontal index `param` around `node`."""
+    scope = state.entry_node(node) if not isinstance(node, dace_nodes.EntryNode) else node
+    while scope is not None:
+        if param in scope.map.params:
+            outer = state.entry_node(scope)
+            if (
+                outer is not None
+                and len(outer.map.params) == 1
+                and outer.map.params[0] == f"{_TILE_PREFIX}_{param}"
+            ):
+                return dace.symbol(outer.map.params[0])
+            return None
+        scope = state.entry_node(scope)
+    return None
 
 
 def _is_h_point(subset: dace_subsets.Range) -> bool:
@@ -181,7 +287,13 @@ def _rewrite_sdfg(
                     else (src, edge.src_conn)
                 )
                 if _is_h_point(subset):
-                    memlet.subset = _point_h(subset, block_size, block_stride)
+                    h = subset.ranges[0][0]
+                    tile = (
+                        _enclosing_tile(state, tasklet, h.name)
+                        if isinstance(h, sympy.Symbol)
+                        else None
+                    )
+                    memlet.subset = _point_h(subset, block_size, block_stride, tile)
                 else:
                     _rewrite_tasklet(tasklet, conn, subset, block_size, block_stride)
                     memlet.subset = _full_h(subset, desc)

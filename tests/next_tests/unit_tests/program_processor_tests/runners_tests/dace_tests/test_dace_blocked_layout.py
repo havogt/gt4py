@@ -178,3 +178,50 @@ def test_gtfn_rejects_blocked_fields():
     )
     with pytest.raises(NotImplementedError):
         program(a, b, offset_provider={})
+
+
+@gtx.field_operator
+def _increment(
+    vn: gtx.Field[[Edge, K], float], incr: gtx.Field[[Edge, K], float], active: bool
+) -> gtx.Field[[Edge, K], float]:
+    return vn + incr if active else vn
+
+
+@gtx.program
+def increment(
+    vn: gtx.Field[[Edge, K], float],
+    incr: gtx.Field[[Edge, K], float],
+    out: gtx.Field[[Edge, K], float],
+    active: bool,
+):
+    _increment(vn, incr, active, out=out)
+
+
+def test_blocked_fields_per_call_and_unused():
+    """The layout of a parameter may change between calls, also where a static argument makes it unused."""
+    n, n_lev, block_size = 40, 5, 8
+    rng = np.random.default_rng(0)
+    vn, incr = rng.random((n, n_lev)), rng.random((n, n_lev))
+    program = (
+        increment.with_backend(
+            make_dace_backend(gpu=False, unstructured_horizontal_has_unit_stride=True)
+        )
+        .with_compilation_options(blocked_fields=True, enable_jit=True)
+        .compile(active=[False, True], offset_provider={})
+    )
+
+    def blocked(a):
+        return gtx.as_blocked_field({Edge: n, K: n_lev}, _to_blocked(a, block_size))
+
+    for incr_blocked, active in [
+        (False, True),
+        (True, True),
+        (True, False),
+        (True, False),
+        (False, True),
+        (True, True),
+    ]:
+        out = blocked(np.zeros((n, n_lev)))
+        incr_field = blocked(incr) if incr_blocked else gtx.as_field([Edge, K], incr.copy())
+        program(blocked(vn), incr_field, out, active, offset_provider={})
+        np.testing.assert_allclose(out.asnumpy(), vn + incr if active else vn)

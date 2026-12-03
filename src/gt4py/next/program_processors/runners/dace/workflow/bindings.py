@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Final
 
 import dace
@@ -109,6 +110,7 @@ def _parse_gt_param(
     arg: str,
     code: codegen.TextBlock,
     sdfg_arglist: dict[str, dace.data.Data],
+    sdfg_symbols: Collection[str] = (),
 ) -> None:
     """Emit Python code to parse a program argument and set the required fields in the SDFG arglist.
 
@@ -131,6 +133,7 @@ def _parse_gt_param(
                 arg=tuple_arg,
                 code=code,
                 sdfg_arglist=sdfg_arglist,
+                sdfg_symbols=sdfg_symbols,
             )
 
     elif param_name not in sdfg_arglist:
@@ -182,7 +185,7 @@ def _parse_gt_param(
                             )
                 _update_sdfg_array_strides(code, sdfg_arglist, arg, sdfg_arg_desc, sdfg_arg_index)
                 block_stride = gtx_dace_args.block_stride_symbol(param_name)
-                if block_stride.name in sdfg_arglist:
+                if block_stride.name in sdfg_symbols:
                     code.append(
                         f"assert len({arg}.__gt_buffer_info__.elem_strides) == 3, '{param_name} must be a blocked field'"
                     )
@@ -293,7 +296,7 @@ def _create_sdfg_bindings(
         )
         for param, arg in zip(program_source.entry_point.parameters, arg_vars):
             assert isinstance(param.type_, ts.DataType)
-            _parse_gt_param(param.name, param.type_, arg, code, sdfg_arglist)
+            _parse_gt_param(param.name, param.type_, arg, code, sdfg_arglist, sdfg.symbols.keys())
 
         # In the regular case, the connectivity fields are allocated at the beginning
         # of the application and then used during its entire lifetime and never reallocated.
