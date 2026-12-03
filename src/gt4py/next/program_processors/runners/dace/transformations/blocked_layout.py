@@ -55,7 +55,20 @@ def gt_apply_blocked_layout(
     if constants:
         gtx_simplify.gt_substitute_compiletime_symbols(sdfg, constants, validate=False)
     if not gpu and len(set(blocked.values())) == 1:
-        _tile_horizontal_maps(sdfg, blocked, next(iter(blocked.values())))
+        # the transients of the tiled maps get the blocked layout too, so that a block of every
+        # array a tile touches is contiguous
+        block_size = next(iter(blocked.values()))
+        for name in _blockable_transients(sdfg):
+            desc = sdfg.arrays[name]
+            # the horizontal extent becomes that of the spread index `(h // P) * (P*nlev - P) + h`
+            spread_size = (
+                dace.symbolic.int_ceil(desc.shape[0], block_size) * block_size * desc.shape[1]
+            )
+            desc.set_shape(
+                (spread_size, desc.shape[1]), strides=(1, block_size), total_size=spread_size
+            )
+            blocked[name] = block_size
+        _tile_horizontal_maps(sdfg, blocked, block_size)
     block_strides = {}
     for name, block_size in blocked.items():
         block_stride = gtx_dace_args.block_stride_symbol(name)
@@ -69,6 +82,39 @@ def gt_apply_blocked_layout(
         if block_stride.name not in sdfg.symbols:
             sdfg.add_symbol(block_stride.name, block_stride.dtype)
     sdfg.validate()
+
+
+def _blockable_transients(sdfg: dace.SDFG) -> list[str]:
+    """Transient `(H, K)` arrays indexed by a horizontal map parameter in their first dimension."""
+    candidates = {
+        name
+        for name, desc in sdfg.arrays.items()
+        if desc.transient
+        and type(desc) is dace.data.Array
+        and len(desc.shape) == 2
+        and desc.storage in (dace.dtypes.StorageType.Default, dace.dtypes.StorageType.CPU_Heap)
+    }
+    horizontal, excluded = set(), set()
+    for ise in sdfg.all_interstate_edges():
+        excluded |= candidates & set(ise.data.free_symbols)
+    for state in sdfg.states():
+        for edge in state.edges():
+            memlet = edge.data
+            nodes = [n for n in (edge.src, edge.dst) if isinstance(n, dace_nodes.AccessNode)]
+            touched = {n.data for n in nodes} | {memlet.data}
+            for name in candidates & touched:
+                if memlet.data != name or any(
+                    isinstance(n, (dace_nodes.LibraryNode, dace_nodes.NestedSDFG))
+                    for n in (edge.src, edge.dst)
+                ):
+                    excluded.add(name)
+                    continue
+                h, k = (dace.symbolic.pystr_to_symbolic(r[0]) for r in memlet.subset.ranges)
+                if any(str(s).endswith("_gtx_horizontal") for s in k.free_symbols):
+                    excluded.add(name)
+                elif any(str(s).endswith("_gtx_horizontal") for s in h.free_symbols):
+                    horizontal.add(name)
+    return sorted(horizontal - excluded)
 
 
 _TILE_PREFIX = "__blk"
@@ -165,6 +211,15 @@ def _point_h(
     else:
         g = _spread(h, block_size, block_stride)
     return dace_subsets.Range([(g, g, 1), *subset.ranges[1:]])
+
+
+def _edge_tile(state: dace.SDFGState, edge: Any, subset: dace_subsets.Range) -> dace.symbol | None:
+    """The tile symbol if the horizontal index of `subset` is the index of an enclosing tiled map."""
+    h = subset.ranges[0][0]
+    if not isinstance(h, sympy.Symbol):
+        return None
+    inner = edge.src if isinstance(edge.dst, dace_nodes.ExitNode) else edge.dst
+    return _enclosing_tile(state, inner, h.name)
 
 
 def _enclosing_tile(state: dace.SDFGState, node: dace_nodes.Node, param: str) -> dace.symbol | None:
@@ -296,7 +351,9 @@ def _rewrite_sdfg(
                         raise NotImplementedError(
                             f"Copy into or from blocked field '{name}' in state '{state}'."
                         )
-                    memlet.other_subset = _point_h(other, block_size, block_stride)
+                    memlet.other_subset = _point_h(
+                        other, block_size, block_stride, _edge_tile(state, edge, other)
+                    )
                 continue
             subset = memlet.subset
             assert isinstance(subset, dace_subsets.Range)
@@ -312,13 +369,9 @@ def _rewrite_sdfg(
                     else (src, edge.src_conn)
                 )
                 if _is_h_point(subset):
-                    h = subset.ranges[0][0]
-                    tile = (
-                        _enclosing_tile(state, tasklet, h.name)
-                        if isinstance(h, sympy.Symbol)
-                        else None
+                    memlet.subset = _point_h(
+                        subset, block_size, block_stride, _edge_tile(state, edge, subset)
                     )
-                    memlet.subset = _point_h(subset, block_size, block_stride, tile)
                 else:
                     _rewrite_tasklet(tasklet, conn, subset, block_size, block_stride)
                     memlet.subset = _full_h(subset, desc)
@@ -338,7 +391,9 @@ def _rewrite_sdfg(
                     nsdfg_node.symbol_mapping[block_stride.name] = block_stride
                     _rewrite_sdfg(nsdfg_node.sdfg, conn, block_size, block_stride, visited)
                 elif _is_h_point(subset):
-                    memlet.subset = _point_h(subset, block_size, block_stride)
+                    memlet.subset = _point_h(
+                        subset, block_size, block_stride, _edge_tile(state, edge, subset)
+                    )
                 else:
                     raise NotImplementedError(
                         f"Blocked field '{name}' passed as a horizontal slice to '{nsdfg_node}'."
@@ -351,10 +406,14 @@ def _rewrite_sdfg(
                     raise NotImplementedError(
                         f"Copy of a horizontal range of blocked field '{name}' in state '{state}'."
                     )
-                memlet.subset = _point_h(subset, block_size, block_stride)
+                memlet.subset = _point_h(
+                    subset, block_size, block_stride, _edge_tile(state, edge, subset)
+                )
 
             elif _is_h_point(subset):
-                memlet.subset = _point_h(subset, block_size, block_stride)
+                memlet.subset = _point_h(
+                    subset, block_size, block_stride, _edge_tile(state, edge, subset)
+                )
             else:
                 # memlet between scope nodes: over-approximate in the horizontal dimension
                 memlet.subset = _full_h(subset, desc)
