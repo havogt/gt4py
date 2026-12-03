@@ -558,6 +558,14 @@ class DaCeTranslator(
         if not on_gpu:
             gtx_transformations.gt_single_element_copies_to_tasklets(sdfg)
 
+        if os.environ.get("GT4PY_DACE_MAP_TIMERS", "0") == "1":
+            # measurement aid, not for merging: time every top-level map; the reports land in
+            # `<build folder>/perf/*.json`
+            for st in sdfg.states():
+                for n in st.nodes():
+                    if isinstance(n, dace.nodes.MapEntry) and st.entry_node(n) is None:
+                        n.map.instrument = dace.InstrumentationType.Timer
+
         if self.async_sdfg_call:
             make_sdfg_call_async(sdfg, on_gpu)
         else:
