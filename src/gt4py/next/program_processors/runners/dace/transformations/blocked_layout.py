@@ -79,6 +79,11 @@ def _horizontal_param(map_entry: dace_nodes.MapEntry) -> str | None:
     return params[0] if len(params) == 1 else None
 
 
+def _is_multiple(value: Any, block_size: int) -> bool:
+    value = dace.symbolic.pystr_to_symbolic(value)
+    return bool(value.is_Integer and int(value) % block_size == 0)
+
+
 def _tile_horizontal_maps(sdfg: dace.SDFG, blocked: Mapping[str, int], block_size: int) -> None:
     for state in sdfg.states():
         for me in [
@@ -120,9 +125,12 @@ def _tile_horizontal_maps(sdfg: dace.SDFG, blocked: Mapping[str, int], block_siz
                 [(dace.symbolic.int_floor(begin, block_size) * block_size, end, block_size)]
             )
             new_ranges = list(me.map.range.ranges)
+            # plain bounds where the range is block aligned, so the inner loop has a fixed trip count
             new_ranges[me.map.params.index(param)] = (
-                sympy.Max(tile, begin),
-                sympy.Min(tile + block_size - 1, end),
+                tile if _is_multiple(begin, block_size) else sympy.Max(tile, begin),
+                tile + block_size - 1
+                if _is_multiple(end + 1, block_size)
+                else sympy.Min(tile + block_size - 1, end),
                 1,
             )
             me.map.range = dace_subsets.Range(new_ranges)
