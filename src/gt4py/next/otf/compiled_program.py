@@ -19,7 +19,7 @@ import threading
 import types
 import warnings
 import weakref
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Any, Generic, TypeAlias, TypeVar
 
 from gt4py._core import definitions as core_defs
@@ -710,6 +710,7 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
     def compile(
         self,
         offset_providers: list[common.OffsetProvider | common.OffsetProviderType],
+        field_block_sizes: Mapping[str, int] | None = None,
         **static_args: list[ScalarOrTupleOfScalars],
     ) -> None:
         """
@@ -738,12 +739,20 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
                             strict=True,
                         )
                     )
-                if layout_exprs := (self.argument_descriptor_mapping or {}).get(
+                layout_exprs = (self.argument_descriptor_mapping or {}).get(
                     arguments.FieldLayoutDescriptor
-                ):
-                    # ahead-of-time variants are compiled for ordinary (non-blocked) fields
+                )
+                if field_block_sizes and not layout_exprs:
+                    raise ValueError(
+                        "'field_block_sizes' needs the compilation option 'blocked_fields'."
+                    )
+                if layout_exprs:
+                    if unknown := set(field_block_sizes or {}) - set(layout_exprs):
+                        raise ValueError(f"No field parameters {sorted(unknown)} to block.")
                     argument_descriptors[arguments.FieldLayoutDescriptor] = {
-                        expr: arguments.FieldLayoutDescriptor(block_size=None)
+                        expr: arguments.FieldLayoutDescriptor(
+                            block_size=(field_block_sizes or {}).get(expr)
+                        )
                         for expr in layout_exprs
                     }
                 self._compile_variant(

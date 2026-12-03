@@ -245,3 +245,30 @@ def test_blocked_fields_per_call_and_unused():
         incr_field = blocked(incr) if incr_blocked else gtx.as_field([Edge, K], incr.copy())
         program(blocked(vn), incr_field, out, active, offset_provider={})
         np.testing.assert_allclose(out.asnumpy(), vn + incr if active else vn)
+
+
+def test_precompile_blocked_variant():
+    n, n_lev, block_size = 40, 5, 8
+    rng = np.random.default_rng(0)
+    vn, incr = rng.random((n, n_lev)), rng.random((n, n_lev))
+    program = (
+        increment.with_backend(
+            make_dace_backend(gpu=False, unstructured_horizontal_has_unit_stride=True)
+        )
+        .with_compilation_options(blocked_fields=True, enable_jit=False)
+        .compile(
+            active=[True],
+            offset_provider={},
+            field_block_sizes={"vn": block_size, "incr": block_size, "out": block_size},
+        )
+    )
+
+    def blocked(a):
+        return gtx.as_blocked_field({Edge: n, K: n_lev}, _to_blocked(a, block_size))
+
+    out = blocked(np.zeros((n, n_lev)))
+    program(blocked(vn), blocked(incr), out, True, offset_provider={})
+    np.testing.assert_allclose(out.asnumpy(), vn + incr)
+
+    with pytest.raises(RuntimeError, match="No program compiled"):
+        program(blocked(vn), gtx.as_field([Edge, K], incr), out, True, offset_provider={})

@@ -18,7 +18,7 @@ import dataclasses
 import functools
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Generic, Optional, Self, Sequence, TypeAlias, Unpack, override
 
 from gt4py import eve
@@ -183,11 +183,17 @@ class _CompilableGTEntryPointMixin(Generic[ffront_stages.DSLDefinitionT]):
         | common.OffsetProvider
         | list[common.OffsetProviderType | common.OffsetProvider]
         | None = None,
+        *,
+        field_block_sizes: Mapping[str, int] | None = None,
         **static_args: list[xtyping.MaybeNestedInTuple[core_defs.Scalar]],
     ) -> Self:
         """
         Compiles the program or operator for the given combination of static arguments and offset
         provider type.
+
+        With the compilation option `blocked_fields`, `field_block_sizes` maps the field parameters
+        that will receive blocked fields (see `as_blocked_field`) to their block size; the variant
+        is compiled for that layout combination.
 
         Note: Unlike `with_...` methods, this method does not return a new instance of the program,
         but adds the compiled variants to the current program instance.
@@ -223,7 +229,9 @@ class _CompilableGTEntryPointMixin(Generic[ffront_stages.DSLDefinitionT]):
             for op in offset_provider
         )
 
-        self._compiled_programs.compile(offset_providers=offset_provider, **static_args)
+        self._compiled_programs.compile(
+            offset_providers=offset_provider, field_block_sizes=field_block_sizes, **static_args
+        )
         return self
 
 
