@@ -217,8 +217,14 @@ class MapIterationOrder(dace_transformation.SingleStateTransformation):
         if not map_params_to_order:
             return None
 
-        # The final parameter order is that the "leading ones" are right most.
-        #  However, their order, if there are multiple of the same kind, is unspecific.
+        # The final parameter order is that the "leading ones" are right most. If there
+        #  are multiple of the same kind, the first one in the canonical dimension order,
+        #  see `gtx_common.order_dimensions()`, is the right most one, because the GT4Py
+        #  allocator and `gt_change_strides()` give it the smallest stride.
+        map_params_to_order.sort(
+            key=lambda map_param: map_param.removeprefix("i_").rsplit("_gtx_", 1)[0],
+            reverse=True,
+        )
         new_map_params: list[str] = [
             map_param for map_param in map_params if map_param not in map_params_to_order
         ]

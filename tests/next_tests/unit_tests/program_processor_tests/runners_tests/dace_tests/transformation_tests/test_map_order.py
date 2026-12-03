@@ -14,6 +14,7 @@ import numpy as np
 
 from gt4py.next import common as gtx_common
 from gt4py.next.program_processors.runners.dace import (
+    lowering as gtx_dace_lowering,
     transformations as gtx_transformations,
 )
 
@@ -115,6 +116,33 @@ def test_map_order_unit_strides_kind_2():
     # Because there is no vertical, the transformation should not apply.
     assert nb_applies == 0
     assert original_map_order == new_map_order
+
+
+@pytest.mark.parametrize("initial_order", [("I", "J", "K"), ("K", "J", "I"), ("J", "K", "I")])
+def test_map_order_unit_strides_kind_canonical_horizontal_order(initial_order: tuple[str, ...]):
+    dims = {
+        "I": gtx_common.Dimension("I"),
+        "J": gtx_common.Dimension("J"),
+        "K": gtx_common.Dimension("K", kind=gtx_common.DimensionKind.VERTICAL),
+    }
+    map_params = {name: gtx_dace_lowering.get_map_variable(dim) for name, dim in dims.items()}
+    sdfg = _make_test_sdfg([map_params[name] for name in initial_order])
+    map_entry: dace.nodes.MapEntry = util.count_nodes(sdfg, dace.nodes.MapEntry, True)[0]
+
+    gtx_transformations.gt_set_iteration_order(
+        sdfg=sdfg,
+        unit_strides_kind=gtx_common.DimensionKind.HORIZONTAL,
+    )
+
+    # `I` is the first horizontal dimension in the canonical order, it has stride 1.
+    assert map_entry.map.params == [map_params["K"], map_params["J"], map_params["I"]]
+    assert (
+        gtx_transformations.gt_set_iteration_order(
+            sdfg=sdfg,
+            unit_strides_kind=gtx_common.DimensionKind.HORIZONTAL,
+        )
+        == 0
+    )
 
 
 def test_map_order_unit_strides_dim_1():
