@@ -23,13 +23,36 @@ from __future__ import annotations
 
 import atexit
 import contextvars
+import json
 import queue
+import sys
 import threading
+import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+from gt4py.next import config
+
 
 _R = TypeVar("_R")
+
+_trace: list[tuple[str, int, str, str]] | None = [] if config.ASYNC_TRACE_FILE else None
+
+
+def _record(event: str, label: str = "") -> None:
+    if _trace is not None:
+        _trace.append((event, time.perf_counter_ns(), threading.current_thread().name, label))
+
+
+def _write_trace() -> None:
+    if _trace and config.ASYNC_TRACE_FILE:
+        with open(config.ASYNC_TRACE_FILE, "w") as f:
+            for event, t_ns, thread, label in _trace:
+                f.write(
+                    json.dumps({"event": event, "t_ns": t_ns, "thread": thread, "label": label})
+                    + "\n"
+                )
+
 
 _STOP = object()
 
@@ -44,6 +67,8 @@ class _Stream:
         self._executor: int | None = None
 
     def submit(self, func: Callable[..., Any], *args: Any) -> None:
+        if _trace is not None:
+            _record("submit", _label(func, args))
         with self._cond:
             self.pending += 1
         self._queue.put((func, args))
@@ -58,7 +83,11 @@ class _Stream:
             func, args = item
             try:
                 if self.error is None:
+                    if _trace is not None:
+                        _record("start", _label(func, args))
                     func(*args)
+                    if _trace is not None:
+                        _record("end")
             except BaseException as error:
                 self.error = error
             finally:
@@ -75,11 +104,21 @@ class _Stream:
         if threading.get_ident() == self._executor:
             # A queued call touching field data: everything before it has already run.
             return
+        if _trace is not None:
+            _record("sync_begin", f"pending={self.pending}")
         with self._cond:
             self._cond.wait_for(lambda: self.pending == 0)
             error, self.error = self.error, None
+        if _trace is not None:
+            _record("sync_end")
         if error is not None:
             raise error
+
+
+def _label(func: Callable[..., Any], args: tuple[Any, ...]) -> str:
+    target = getattr(args[0], "_sdfg", None) if args else None
+    name = getattr(target, "name", None) or getattr(func, "__name__", None)
+    return str(name if name is not None else func)
 
 
 _worker_stream: _Stream | None = None
@@ -136,10 +175,17 @@ def run_on_helper_thread(func: Callable[..., _R], *args: Any, **kwargs: Any) -> 
         finally:
             stream.stop()
 
+    _record("helper_begin")
+    switch_interval = sys.getswitchinterval()
+    sys.setswitchinterval(config.ASYNC_SWITCH_INTERVAL_US * 1e-6)
     thread = threading.Thread(target=helper, name="gt4py-async-helper")
-    thread.start()
-    stream.execute()
-    thread.join()
+    try:
+        thread.start()
+        stream.execute()
+        thread.join()
+    finally:
+        sys.setswitchinterval(switch_interval)
+    _record("helper_end")
     stream._executor = None
     stream.synchronize()
     ((returned, result),) = outcome
@@ -148,4 +194,5 @@ def run_on_helper_thread(func: Callable[..., _R], *args: Any, **kwargs: Any) -> 
     return result
 
 
+atexit.register(_write_trace)
 atexit.register(synchronize)
