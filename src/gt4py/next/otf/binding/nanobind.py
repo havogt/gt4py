@@ -125,25 +125,39 @@ class BindingCodeGenerator(TemplatedGenerator):
     def visit_WrapperFunction(
         self, node: WrapperFunction, **kwargs: Any
     ) -> Union[str, Collection[str]]:
-        return_stmt = "return _gt_return;" if isinstance(node.body, ReturnStmt) else ""
-        return self.generic_visit(node, return_stmt=return_stmt)
+        returns = isinstance(node.body, ReturnStmt)
+        return self.generic_visit(
+            node, returns=returns, return_stmt="return _gt_return;" if returns else ""
+        )
 
+    # The GIL is released only around the computation: argument conversion and the
+    # `exec_info` update need it.
     WrapperFunction = as_jinja(
         """\
         decltype(auto) {{name}}(
             {{"\n,".join(parameters + ["std::optional<nanobind::dict> _gt_exec_info"])}}
         )
         {
-            if (!_gt_exec_info.has_value()) {
-                {{body}}            
-                {{return_stmt}}
-            }
-            else {
+            double _gt_duration = 0.0;
+            auto _gt_run = [&](bool _gt_timed) -> decltype(auto) {
                 auto _gt_start = std::chrono::high_resolution_clock::now();
                 {{body}}
-                {% if _this_node.on_device %}cudaDeviceSynchronize();{% endif %}
-                auto _gt_stop = std::chrono::high_resolution_clock::now();
-                _gt_exec_info->operator[]("run_cpp_duration") = std::chrono::duration<double>(_gt_stop - _gt_start).count();
+                if (_gt_timed) {
+                    {% if _this_node.on_device %}cudaDeviceSynchronize();{% endif %}
+                    _gt_duration = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - _gt_start).count();
+                }
+                {{return_stmt}}
+            };
+            if (!_gt_exec_info.has_value()) {
+                nanobind::gil_scoped_release _gt_nogil;
+                return _gt_run(false);
+            }
+            else {
+                {% if returns %}auto _gt_return = {% endif %}[&]() -> decltype(auto) {
+                    nanobind::gil_scoped_release _gt_nogil;
+                    return _gt_run(true);
+                }();
+                _gt_exec_info->operator[]("run_cpp_duration") = _gt_duration;
                 {{return_stmt}}
             }
         }\

@@ -15,7 +15,7 @@ from typing import Any, TypeAlias
 import numpy as np
 
 import gt4py._core.definitions as core_defs
-from gt4py.next import backend, common, field_utils
+from gt4py.next import async_dispatch, backend, common, config, field_utils
 from gt4py.next.embedded import nd_array_field
 from gt4py.next.instrumentation import metrics
 from gt4py.next.iterator import ir as itir
@@ -32,7 +32,7 @@ def convert_arg(arg: Any) -> Any:
         # `Field` is the most likely case, we use `__gt_origin__` as the property is needed anyway
         # and (currently) uniquely identifies a `NDArrayField` (which is the only supported `Field`)
         assert isinstance(arg, nd_array_field.NdArrayField)
-        return arg.ndarray, origin
+        return arg._ndarray, origin
     if isinstance(arg, tuple):
         return tuple(convert_arg(a) for a in arg)
     if isinstance(arg, np.bool_):
@@ -47,6 +47,8 @@ def convert_arg(arg: Any) -> Any:
 def convert_args(
     inp: artifacts.ExecutableProgram, device: core_defs.DeviceType = core_defs.DeviceType.CPU
 ) -> artifacts.ExecutableProgram:
+    run_async = config.ASYNC_CPU_DISPATCH and device == core_defs.DeviceType.CPU
+
     def decorated_program(
         *args: Any,
         offset_provider: dict[str, common.OffsetProviderElem],
@@ -58,8 +60,15 @@ def convert_args(
         converted_args = (convert_arg(arg) for arg in args)
         conn_args = extract_connectivity_args(offset_provider, device)
 
+        collect_metrics = metrics.is_level_enabled(metrics.PERFORMANCE)
+        if run_async and not collect_metrics:
+            # The converted args hold the buffers, keeping them alive until the call has run.
+            async_dispatch.submit(inp, *converted_args, *conn_args)
+            return
+
         opt_kwargs: dict[str, Any] = {}
-        if collect_metrics := metrics.is_level_enabled(metrics.PERFORMANCE):
+        if collect_metrics:
+            async_dispatch.synchronize()
             # If we are collecting metrics, we need to add the `exec_info` argument
             # to the `inp` call, which will be used to collect performance metrics.
             exec_info: dict[str, float] = {}

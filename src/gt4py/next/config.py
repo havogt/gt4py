@@ -226,3 +226,8 @@ if _dump_metrics_at_exit_env is not None:
 #: The default for whether to allow jit-compilation for a compiled program.
 #: This default can be overriden per program.
 ENABLE_JIT_DEFAULT: bool = env_flag_to_bool("GT4PY_ENABLE_JIT_DEFAULT", default=True)
+
+#: Execute compiled CPU programs asynchronously on a worker thread, in call order (like a CUDA
+#: stream). Host access to field data through the `Field` API synchronizes first; raw buffers
+#: obtained earlier require an explicit `gt4py.next.async_dispatch.synchronize()`.
+ASYNC_CPU_DISPATCH: bool = env_flag_to_bool("GT4PY_ASYNC_CPU_DISPATCH", default=False)
