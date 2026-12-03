@@ -90,20 +90,18 @@ def _tile_horizontal_maps(sdfg: dace.SDFG, blocked: Mapping[str, int], block_siz
             begin, end, step = me.map.range[dim]
             assert step == 1
             schedule = me.map.schedule
-            sm = dace_dataflow.StripMining()
-            sm.setup_match(
+            dace_dataflow.StripMining.apply_to(
                 sdfg,
-                sdfg.cfg_id,
-                state.block_id,
-                {dace_dataflow.StripMining.map_entry: state.node_id(me)},
-                0,
+                options={
+                    "dim_idx": dim,
+                    "new_dim_prefix": _TILE_PREFIX,
+                    "tile_size": str(block_size),
+                    "tile_stride": str(block_size),
+                    "divides_evenly": False,
+                },
+                save=False,
+                map_entry=me,
             )
-            sm.dim_idx = dim
-            sm.new_dim_prefix = _TILE_PREFIX
-            sm.tile_size = str(block_size)
-            sm.tile_stride = str(block_size)
-            sm.divides_evenly = False
-            sm.apply(state, sdfg)
             outer = state.entry_node(me)
             tile = dace.symbol(outer.map.params[0])
             outer.map.range = dace_subsets.Range(
