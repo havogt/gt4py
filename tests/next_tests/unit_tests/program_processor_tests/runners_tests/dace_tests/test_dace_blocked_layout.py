@@ -104,35 +104,54 @@ def _to_blocked(a: np.ndarray, block_size: int) -> np.ndarray:
     return buf
 
 
+@pytest.fixture(
+    params=[False, pytest.param(True, marks=pytest.mark.requires_gpu)], ids=["CPU", "GPU"]
+)
+def gpu(request):
+    return request.param
+
+
+def _xp(gpu: bool):
+    if gpu:
+        import cupy as cp
+
+        return cp
+    return np
+
+
 @pytest.mark.parametrize("block_size", [1, 8, 32])
 @pytest.mark.parametrize(
     "blocked", [("vn", "w", *OUTPUTS), ("vn", "s_out"), ("w", "c_out", "vn_out", "vn_copy")]
 )
-def test_blocked_fields(block_size, blocked):
+def test_blocked_fields(block_size, blocked, gpu):
     n_cells, n_lev = 100, 7
     n_edges = 3 * n_cells // 2
     rng = np.random.default_rng(0)
     c2e = rng.integers(0, n_edges, size=(n_cells, 3), dtype=np.int32)
     e2c = rng.integers(0, n_cells, size=(n_edges, 2), dtype=np.int32)
+    xp = _xp(gpu)
     offset_provider = {
-        "C2E": gtx.as_connectivity([Cell, C2EDim], Edge, c2e),
-        "E2C": gtx.as_connectivity([Edge, E2CDim], Cell, e2c),
+        "C2E": gtx.as_connectivity([Cell, C2EDim], Edge, xp.asarray(c2e)),
+        "E2C": gtx.as_connectivity([Edge, E2CDim], Cell, xp.asarray(e2c)),
     }
     sizes = {Cell: n_cells, Edge: n_edges, K: n_lev, C2EDim: 3}
     data = {k: rng.random(tuple(sizes[d] for d in dims)) for k, dims in DIMS.items()}
     scalars = (3, n_cells - 5, 7, n_edges - 2, n_lev)
 
     program = testee.with_backend(
-        make_dace_backend(gpu=False, unstructured_horizontal_has_unit_stride=True)
+        make_dace_backend(gpu=gpu, unstructured_horizontal_has_unit_stride=True)
     ).with_compilation_options(blocked_fields=True, enable_jit=True)
 
-    reference = {k: gtx.as_field(DIMS[k], v.copy()) for k, v in data.items()}
+    reference = {k: gtx.as_field(DIMS[k], xp.asarray(v)) for k, v in data.items()}
     program(*reference.values(), *scalars, offset_provider=offset_provider)
 
     args = {
-        k: gtx.as_blocked_field({DIMS[k][0]: v.shape[0], K: n_lev}, _to_blocked(v, block_size))
+        k: gtx.as_blocked_field(
+            {DIMS[k][0]: v.shape[0], K: n_lev},
+            xp.asfortranarray(xp.asarray(_to_blocked(v, block_size))),
+        )
         if k in blocked
-        else gtx.as_field(DIMS[k], v.copy())
+        else gtx.as_field(DIMS[k], xp.asarray(v))
         for k, v in data.items()
     }
     for _ in range(2):  # the first call constructs the SDFG arguments, the second uses fast-call
@@ -143,7 +162,8 @@ def test_blocked_fields(block_size, blocked):
             )
 
     for k in set(blocked) & set(OUTPUTS):
-        padding = args[k].ndarray.transpose(2, 0, 1).reshape(-1, n_lev)[data[k].shape[0] :]
+        buf = args[k].ndarray.get() if gpu else args[k].ndarray
+        padding = buf.transpose(2, 0, 1).reshape(-1, n_lev)[data[k].shape[0] :]
         assert np.all(np.isnan(padding))
 
 

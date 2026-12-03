@@ -518,9 +518,7 @@ class DaCeTranslator(
             )
 
         if blocked_fields:
-            if on_gpu:
-                raise NotImplementedError("Blocked fields are only supported on CPU.")
-            gtx_transformations.gt_apply_blocked_layout(sdfg, blocked_fields)
+            gtx_transformations.gt_apply_blocked_layout(sdfg, blocked_fields, gpu=on_gpu)
 
         if self.async_sdfg_call:
             make_sdfg_call_async(sdfg, on_gpu)

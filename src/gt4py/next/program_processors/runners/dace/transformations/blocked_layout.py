@@ -28,7 +28,9 @@ from gt4py.next.program_processors.runners.dace import sdfg_args as gtx_dace_arg
 from gt4py.next.program_processors.runners.dace.transformations import simplify as gtx_simplify
 
 
-def gt_apply_blocked_layout(sdfg: dace.SDFG, blocked_fields: Mapping[str, int]) -> None:
+def gt_apply_blocked_layout(
+    sdfg: dace.SDFG, blocked_fields: Mapping[str, int], gpu: bool = False
+) -> None:
     """Rewrite all accesses to the given field arguments (name -> block size) for the blocked layout.
 
     Top-level maps that access a blocked field at their horizontal index are first tiled in
@@ -44,7 +46,7 @@ def gt_apply_blocked_layout(sdfg: dace.SDFG, blocked_fields: Mapping[str, int]) 
     }
     if origin_symbols:
         gtx_simplify.gt_substitute_compiletime_symbols(sdfg, origin_symbols, validate=False)
-    if len(set(blocked.values())) == 1:
+    if not gpu and len(set(blocked.values())) == 1:
         _tile_horizontal_maps(sdfg, blocked, next(iter(blocked.values())))
     for name, block_size in blocked.items():
         desc = sdfg.arrays[name]
@@ -228,9 +230,16 @@ def _range_copies_to_maps(sdfg: dace.SDFG, name: str) -> None:
             if own is None or not _is_h_point(own):
                 pairs.append((src, dst))
         for src, dst in dict.fromkeys(pairs):
+            top_level = state.entry_node(src) is None
+            on_gpu = sdfg.arrays[name].storage == dace.dtypes.StorageType.GPU_Global
+            maps_before = {n for n in state.nodes() if isinstance(n, dace_nodes.MapEntry)}
             dace_dataflow.CopyToMap.apply_to(
                 sdfg, options={"ignore_strides": True}, a=src, b=dst, save=False
             )
+            if top_level and on_gpu:
+                for n in state.nodes():
+                    if isinstance(n, dace_nodes.MapEntry) and n not in maps_before:
+                        n.map.schedule = dace.dtypes.ScheduleType.GPU_Device
 
 
 def _rewrite_sdfg(
