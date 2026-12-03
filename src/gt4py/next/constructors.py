@@ -611,7 +611,7 @@ def as_blocked_field(
     """Wrap a blocked buffer `(P, nlev, nblk)` (ICON's nproma layout) as a field over `(H, K)` without copying.
 
     Element `(h, k)` of the field, counted from the domain start, is `data[h % P, k, h // P]`.
-    The buffer must have unit stride in its first dimension.
+    The buffer must be contiguous in Fortran order.
     """
     domain = common.domain(domain)
     if len(domain) != 2 or domain.dims[0].kind != common.DimensionKind.HORIZONTAL:
@@ -628,8 +628,12 @@ def as_blocked_field(
         )
     if domain.ranges[0].start != 0:
         raise ValueError(f"A blocked field must start at horizontal index 0, got '{domain}'.")
-    if data.strides[0] != data.itemsize:
-        raise ValueError("A blocked buffer must have unit stride in its first dimension.")
+    if tuple(data.strides) != (
+        data.itemsize,
+        data.itemsize * block_size,
+        data.itemsize * block_size * n_lev,
+    ):
+        raise ValueError("A blocked buffer '(P, nlev, nblk)' must be contiguous in Fortran order.")
     return nd_array_field.BlockedNdArrayField(domain, data)
 
 

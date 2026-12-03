@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
+from typing import Any
 
 import dace
 import sympy
@@ -33,31 +34,40 @@ def gt_apply_blocked_layout(
 ) -> None:
     """Rewrite all accesses to the given field arguments (name -> block size) for the blocked layout.
 
-    Top-level maps that access a blocked field at their horizontal index are first tiled in
-    blocks of the block size, aligned to the blocks of the field, so that these accesses are
-    affine in the horizontal index inside a block. Blocked fields have zero domain origin.
+    A blocked buffer is contiguous `(P, nlev, nblk)`: the vertical stride is `P` and the block
+    stride `P * nlev`, both known at compile time. Blocked fields have zero horizontal origin.
+    On CPU, top-level maps that access a blocked field at their horizontal index are first tiled
+    in blocks of the block size, aligned to the blocks of the field, so that these accesses are
+    affine in the horizontal index inside a block.
     """
     blocked = {name: p for name, p in blocked_fields.items() if name in sdfg.arrays}
-    origin_symbols = {
-        str(sym): 0
-        for name in blocked
-        for sym in dace.symbolic.pystr_to_symbolic(sdfg.arrays[name].shape[0]).free_symbols
-        if str(sym).endswith("_range_0")
-    }
-    if origin_symbols:
-        gtx_simplify.gt_substitute_compiletime_symbols(sdfg, origin_symbols, validate=False)
-    if not gpu and len(set(blocked.values())) == 1:
-        _tile_horizontal_maps(sdfg, blocked, next(iter(blocked.values())))
+    constants: dict[str, Any] = {}
     for name, block_size in blocked.items():
         desc = sdfg.arrays[name]
         assert not desc.transient and len(desc.shape) == 2
+        constants |= {
+            str(sym): 0
+            for sym in dace.symbolic.pystr_to_symbolic(desc.shape[0]).free_symbols
+            if str(sym).endswith("_range_0")
+        }
+        if dace.symbolic.issymbolic(desc.strides[1]):
+            constants[str(desc.strides[1])] = block_size
+    if constants:
+        gtx_simplify.gt_substitute_compiletime_symbols(sdfg, constants, validate=False)
+    if not gpu and len(set(blocked.values())) == 1:
+        _tile_horizontal_maps(sdfg, blocked, next(iter(blocked.values())))
+    block_strides = {}
+    for name, block_size in blocked.items():
         block_stride = gtx_dace_args.block_stride_symbol(name)
         sdfg.add_symbol(block_stride.name, block_stride.dtype)
         _rewrite_sdfg(sdfg, name, block_size, block_stride)
-    for name in blocked_fields.keys() - blocked.keys():
-        # declared also for unused arguments: the bindings check the layout of every argument
+        block_strides[block_stride.name] = block_size * sdfg.arrays[name].shape[1]
+    sdfg.replace_dict({k: str(v) for k, v in block_strides.items()})
+    for name in blocked_fields:
+        # declared, though unused, for every blocked argument: the bindings read the layout from it
         block_stride = gtx_dace_args.block_stride_symbol(name)
-        sdfg.add_symbol(block_stride.name, block_stride.dtype)
+        if block_stride.name not in sdfg.symbols:
+            sdfg.add_symbol(block_stride.name, block_stride.dtype)
     sdfg.validate()
 
 
