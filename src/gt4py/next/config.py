@@ -231,3 +231,12 @@ ENABLE_JIT_DEFAULT: bool = env_flag_to_bool("GT4PY_ENABLE_JIT_DEFAULT", default=
 #: stream). Host access to field data through the `Field` API synchronizes first; raw buffers
 #: obtained earlier require an explicit `gt4py.next.async_dispatch.synchronize()`.
 ASYNC_CPU_DISPATCH: bool = env_flag_to_bool("GT4PY_ASYNC_CPU_DISPATCH", default=False)
+
+#: GIL switch interval (microseconds) while `async_dispatch.run_on_helper_thread` runs. The executor
+#: thread needs the GIL between queued calls; the default 5 ms interval lets the Python thread keep
+#: it long enough to serialize everything.
+ASYNC_SWITCH_INTERVAL_US: int = env_flag_to_int("GT4PY_ASYNC_SWITCH_INTERVAL_US", default=20)
+
+#: If set, `async_dispatch` records submit/start/end/synchronize timestamps and writes them as
+#: JSON lines to this path at exit.
+ASYNC_TRACE_FILE: str | None = os.environ.get("GT4PY_ASYNC_TRACE_FILE") or None
