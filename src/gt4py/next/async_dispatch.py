@@ -44,7 +44,8 @@ def _record(event: str, label: str = "") -> None:
         _trace.append((event, time.perf_counter_ns(), threading.current_thread().name, label))
 
 
-def _write_trace() -> None:
+def write_trace() -> None:
+    """Write the recorded trace to `GT4PY_ASYNC_TRACE_FILE`; also runs at interpreter exit."""
     if _trace and config.ASYNC_TRACE_FILE:
         with open(config.ASYNC_TRACE_FILE, "w") as f:
             for event, t_ns, thread, label in _trace:
@@ -194,5 +195,5 @@ def run_on_helper_thread(func: Callable[..., _R], *args: Any, **kwargs: Any) -> 
     return result
 
 
-atexit.register(_write_trace)
+atexit.register(write_trace)
 atexit.register(synchronize)
