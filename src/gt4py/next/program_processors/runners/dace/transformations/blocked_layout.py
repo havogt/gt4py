@@ -59,14 +59,7 @@ def gt_apply_blocked_layout(
         # array a tile touches is contiguous
         block_size = next(iter(blocked.values()))
         for name in _blockable_transients(sdfg):
-            desc = sdfg.arrays[name]
-            # the horizontal extent becomes that of the spread index `(h // P) * (P*nlev - P) + h`
-            spread_size = (
-                dace.symbolic.int_ceil(desc.shape[0], block_size) * block_size * desc.shape[1]
-            )
-            desc.set_shape(
-                (spread_size, desc.shape[1]), strides=(1, block_size), total_size=spread_size
-            )
+            _set_blocked_shape(sdfg, name, block_size)
             blocked[name] = block_size
         _tile_horizontal_maps(sdfg, blocked, block_size)
     block_strides = {}
@@ -104,10 +97,17 @@ def _blockable_transients(sdfg: dace.SDFG) -> list[str]:
             touched = {n.data for n in nodes} | {memlet.data}
             for name in candidates & touched:
                 if memlet.data != name or any(
-                    isinstance(n, (dace_nodes.LibraryNode, dace_nodes.NestedSDFG))
-                    for n in (edge.src, edge.dst)
+                    isinstance(n, dace_nodes.LibraryNode) for n in (edge.src, edge.dst)
                 ):
                     excluded.add(name)
+                    continue
+                if isinstance(edge.dst, dace_nodes.NestedSDFG) or isinstance(
+                    edge.src, dace_nodes.NestedSDFG
+                ):
+                    if _full_field_in_column(state, edge):
+                        horizontal.add(name)
+                    else:
+                        excluded.add(name)
                     continue
                 h, k = (dace.symbolic.pystr_to_symbolic(r[0]) for r in memlet.subset.ranges)
                 if any(str(s).endswith("_gtx_horizontal") for s in k.free_symbols):
@@ -115,6 +115,44 @@ def _blockable_transients(sdfg: dace.SDFG) -> list[str]:
                 elif any(str(s).endswith("_gtx_horizontal") for s in h.free_symbols):
                     horizontal.add(name)
     return sorted(horizontal - excluded)
+
+
+def _set_blocked_shape(
+    sdfg: dace.SDFG, name: str, block_size: int, _visited: set[tuple[int, str]] | None = None
+) -> None:
+    """Give a transient, and the nested SDFG arrays it is passed to, the blocked shape and strides."""
+    visited = set() if _visited is None else _visited
+    if (id(sdfg), name) in visited:
+        return
+    visited.add((id(sdfg), name))
+    desc = sdfg.arrays[name]
+    # the horizontal extent becomes that of the spread index `(h // P) * (P*nlev - P) + h`
+    size = dace.symbolic.int_ceil(desc.shape[0], block_size) * block_size * desc.shape[1]
+    desc.set_shape((size, desc.shape[1]), strides=(1, block_size), total_size=size)
+    for state in sdfg.states():
+        for edge in state.edges():
+            if edge.data.data != name:
+                continue
+            for node, conn in ((edge.dst, edge.dst_conn), (edge.src, edge.src_conn)):
+                if isinstance(node, dace_nodes.NestedSDFG):
+                    _set_blocked_shape(node.sdfg, conn, block_size, visited)
+
+
+def _full_field_in_column(state: dace.SDFGState, edge: Any) -> bool:
+    """Whether `edge` passes a whole 2-D array to a nested SDFG inside a horizontal map."""
+    nsdfg_node, conn = (
+        (edge.dst, edge.dst_conn)
+        if isinstance(edge.dst, dace_nodes.NestedSDFG)
+        else (edge.src, edge.src_conn)
+    )
+    if len(nsdfg_node.sdfg.arrays[conn].shape) != 2:
+        return False
+    scope = state.entry_node(nsdfg_node)
+    while scope is not None:
+        if _horizontal_param(scope) is not None:
+            return True
+        scope = state.entry_node(scope)
+    return False
 
 
 _TILE_PREFIX = "__blk"
