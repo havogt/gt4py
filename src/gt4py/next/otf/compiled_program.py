@@ -710,7 +710,7 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
     def compile(
         self,
         offset_providers: list[common.OffsetProvider | common.OffsetProviderType],
-        field_block_sizes: Mapping[str, int] | None = None,
+        field_layouts: Mapping[str, int | None] | Sequence[Mapping[str, int | None]] | None = None,
         **static_args: list[ScalarOrTupleOfScalars],
     ) -> None:
         """
@@ -719,14 +719,45 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
         Note: In case you want to compile for specific combinations of static arguments (instead
         of the combinatoral), you can call compile multiples times.
 
+        With the compilation option `blocked_fields`, each layout in `field_layouts` maps field
+        parameter expressions (e.g. `"vn"`, `"t[0]"`) to the block size of the blocked field they
+        will receive; missing or `None` means an ordinary field. Each layout is one variant, compiled
+        for every combination of offset provider and static arguments.
+
         Examples:
             pool.compile(static_arg0=[0,1], static_arg1=[2,3], ...)
                 will compile for (0,2), (0,3), (1,2), (1,3)
             pool.compile(static_arg0=[0], static_arg1=[2]).compile(static_arg=[1], static_arg1=[3])
                 will compile for (0,2), (1,3)
         """
+        layout_exprs = (self.argument_descriptor_mapping or {}).get(arguments.FieldLayoutDescriptor)
+        if field_layouts is not None and layout_exprs is None:
+            raise ValueError("'field_layouts' needs the compilation option 'blocked_fields'.")
+        layout_descriptors: list[dict[str, arguments.ArgStaticDescriptor] | None] = [None]
+        if layout_exprs is not None:
+            if field_layouts is None or isinstance(field_layouts, Mapping):
+                field_layouts = [field_layouts or {}]
+            unique_layouts: dict[tuple[int | None, ...], None] = {}
+            for layout in field_layouts:
+                if unknown := set(layout) - set(layout_exprs):
+                    raise ValueError(f"No field parameters {sorted(unknown)} to block.")
+                unique_layouts[
+                    tuple(
+                        None if (p := layout.get(expr)) is None else int(p) for expr in layout_exprs
+                    )
+                ] = None
+            layout_descriptors = [
+                {
+                    expr: arguments.FieldLayoutDescriptor(block_size=p)
+                    for expr, p in zip(layout_exprs, block_sizes, strict=True)
+                }
+                for block_sizes in unique_layouts
+            ]
+
         for offset_provider in offset_providers:  # not included in product for better type checking
-            for static_values in itertools.product(*static_args.values()):
+            for static_values, layout_descriptor in itertools.product(
+                itertools.product(*static_args.values()), layout_descriptors
+            ):
                 # The argument descriptors built here must be kept in sync with the
                 # JIT code-path in `decorator._make_compiled_programs_pool`.
                 argument_descriptors: ArgStaticDescriptorsByType = {}
@@ -739,22 +770,8 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
                             strict=True,
                         )
                     )
-                layout_exprs = (self.argument_descriptor_mapping or {}).get(
-                    arguments.FieldLayoutDescriptor
-                )
-                if field_block_sizes and not layout_exprs:
-                    raise ValueError(
-                        "'field_block_sizes' needs the compilation option 'blocked_fields'."
-                    )
-                if layout_exprs:
-                    if unknown := set(field_block_sizes or {}) - set(layout_exprs):
-                        raise ValueError(f"No field parameters {sorted(unknown)} to block.")
-                    argument_descriptors[arguments.FieldLayoutDescriptor] = {
-                        expr: arguments.FieldLayoutDescriptor(
-                            block_size=(field_block_sizes or {}).get(expr)
-                        )
-                        for expr in layout_exprs
-                    }
+                if layout_descriptor is not None:
+                    argument_descriptors[arguments.FieldLayoutDescriptor] = layout_descriptor
                 self._compile_variant(
                     argument_descriptors=argument_descriptors,
                     offset_provider=offset_provider,

@@ -14,7 +14,7 @@ from typing import Any, Final, Literal, Optional
 import dace
 
 from gt4py._core import definitions as core_defs
-from gt4py.next import common, utils as gtx_utils
+from gt4py.next import common
 from gt4py.next.instrumentation import metrics
 from gt4py.next.iterator import ir as itir, transforms as itir_transforms
 from gt4py.next.iterator.ir_utils import misc as ir_misc
@@ -387,20 +387,22 @@ def _preprocess_program(
 
 def _blocked_fields(args: arguments.CompileTimeArgs) -> dict[str, int]:
     """Block size of each blocked field argument, from the `FieldLayoutDescriptor`s."""
-    context = args.argument_descriptor_contexts.get(arguments.FieldLayoutDescriptor, {})
-    blocked = {}
-    for name, descriptor in context.items():
-        if isinstance(descriptor, arguments.FieldLayoutDescriptor):
-            if descriptor.block_size is not None:
-                blocked[name] = descriptor.block_size
-        elif isinstance(descriptor, tuple) and any(
-            isinstance(d, arguments.FieldLayoutDescriptor) and d.block_size is not None
-            for d in gtx_utils.flatten_nested_tuple(descriptor)
+
+    def visit(name: str, descriptor: Any) -> dict[str, int]:
+        # tuple elements are SDFG arguments named with an index suffix, like `flatten_tuple_fields`
+        if isinstance(descriptor, tuple):
+            return {
+                k: v for i, d in enumerate(descriptor) for k, v in visit(f"{name}_{i}", d).items()
+            }
+        if (
+            isinstance(descriptor, arguments.FieldLayoutDescriptor)
+            and descriptor.block_size is not None
         ):
-            raise NotImplementedError(
-                f"Blocked fields in tuple argument '{name}' are not supported."
-            )
-    return blocked
+            return {name: descriptor.block_size}
+        return {}
+
+    context = args.argument_descriptor_contexts.get(arguments.FieldLayoutDescriptor, {})
+    return {k: v for name, d in context.items() for k, v in visit(name, d).items()}
 
 
 @dataclasses.dataclass(frozen=True)

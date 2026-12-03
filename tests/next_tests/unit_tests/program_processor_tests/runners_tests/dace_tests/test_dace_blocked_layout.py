@@ -12,7 +12,8 @@ import numpy as np
 import pytest
 
 from gt4py import next as gtx
-from gt4py.next import neighbor_sum
+from gt4py.next import errors, neighbor_sum
+from gt4py.next.instrumentation import hooks
 from gt4py.next.program_processors.runners import gtfn
 from gt4py.next.program_processors.runners.dace import make_dace_backend
 
@@ -247,28 +248,100 @@ def test_blocked_fields_per_call_and_unused():
         np.testing.assert_allclose(out.asnumpy(), vn + incr if active else vn)
 
 
-def test_precompile_blocked_variant():
-    n, n_lev, block_size = 40, 5, 8
+@gtx.field_operator
+def _combine(
+    vn: gtx.Field[[Edge, K], float],
+    t: tuple[gtx.Field[[Edge, K], float], gtx.Field[[Edge, K], float]],
+    length: gtx.Field[[Edge], float],
+) -> gtx.Field[[Edge, K], float]:
+    return vn + t[0] * length - t[1]
+
+
+@gtx.program
+def combine(
+    vn: gtx.Field[[Edge, K], float],
+    t: tuple[gtx.Field[[Edge, K], float], gtx.Field[[Edge, K], float]],
+    length: gtx.Field[[Edge], float],
+    out: gtx.Field[[Edge, K], float],
+):
+    _combine(vn, t, length, out=out)
+
+
+_N, _N_LEV, _P = 40, 5, 8
+_ALL_BLOCKED = {"vn": _P, "t[0]": _P, "t[1]": _P, "out": _P}
+_MIXED = {"vn": np.int32(_P), "t[1]": _P, "out": None}
+
+
+def _combine_program(**options):
+    return combine.with_backend(
+        make_dace_backend(gpu=False, unstructured_horizontal_has_unit_stride=True)
+    ).with_compilation_options(**options)
+
+
+def _call_combine(program, layout):
     rng = np.random.default_rng(0)
-    vn, incr = rng.random((n, n_lev)), rng.random((n, n_lev))
-    program = (
-        increment.with_backend(
-            make_dace_backend(gpu=False, unstructured_horizontal_has_unit_stride=True)
-        )
-        .with_compilation_options(blocked_fields=True, enable_jit=False)
-        .compile(
-            active=[True],
-            offset_provider={},
-            field_block_sizes={"vn": block_size, "incr": block_size, "out": block_size},
-        )
+    data = {k: rng.random((_N, _N_LEV)) for k in ("vn", "t[0]", "t[1]")}
+    length = rng.random(_N)
+
+    def field(k, a):
+        if layout.get(k) is None:
+            return gtx.as_field([Edge, K], a)
+        return gtx.as_blocked_field({Edge: _N, K: _N_LEV}, _to_blocked(a, layout[k]))
+
+    out = field("out", np.zeros((_N, _N_LEV)))
+    program(
+        field("vn", data["vn"]),
+        (field("t[0]", data["t[0]"]), field("t[1]", data["t[1]"])),
+        gtx.as_field([Edge], length),
+        out,
+        offset_provider={},
+    )
+    np.testing.assert_allclose(
+        out.asnumpy(), data["vn"] + data["t[0]"] * length[:, None] - data["t[1]"]
     )
 
-    def blocked(a):
-        return gtx.as_blocked_field({Edge: n, K: n_lev}, _to_blocked(a, block_size))
 
-    out = blocked(np.zeros((n, n_lev)))
-    program(blocked(vn), blocked(incr), out, True, offset_provider={})
-    np.testing.assert_allclose(out.asnumpy(), vn + incr)
-
+def test_precompile_blocked_variants():
+    program = _combine_program(blocked_fields=True, enable_jit=False).compile(
+        offset_provider={},
+        # `{"vn": None}` is the same layout as `{}`, compiled once
+        field_layouts=[_ALL_BLOCKED, _MIXED, {}, {"vn": None}],
+    )
+    for layout in (_ALL_BLOCKED, _MIXED, {}):
+        _call_combine(program, layout)
     with pytest.raises(RuntimeError, match="No program compiled"):
-        program(blocked(vn), gtx.as_field([Edge, K], incr), out, True, offset_provider={})
+        _call_combine(program, {"vn": _P})
+
+
+def test_precompiled_blocked_variant_matches_call():
+    variants = []
+
+    def count_variants(program_pool, key, backend, argument_descriptors, offset_provider):
+        variants.append(key)
+
+    hooks.compile_variant_hook.register(count_variants)
+    try:
+        program = _combine_program(blocked_fields=True, enable_jit=True).compile(
+            offset_provider={}, field_layouts=_MIXED
+        )
+        assert len(variants) == 1
+        _call_combine(program, _MIXED)
+        assert len(variants) == 1
+        _call_combine(program, _ALL_BLOCKED)
+        assert len(variants) == 2
+    finally:
+        hooks.compile_variant_hook.remove(count_variants)
+
+
+@pytest.mark.parametrize(
+    "options, field_layouts, error, match",
+    [
+        ({"blocked_fields": True}, {"w": _P}, ValueError, "No field parameters"),
+        ({"blocked_fields": True}, {"length": _P}, errors.DSLTypeError, "horizontal, vertical"),
+        ({}, {"vn": _P}, ValueError, "blocked_fields"),
+    ],
+)
+def test_precompile_blocked_variant_errors(options, field_layouts, error, match):
+    program = _combine_program(enable_jit=False, **options)
+    with pytest.raises(error, match=match):
+        program.compile(offset_provider={}, field_layouts=field_layouts)

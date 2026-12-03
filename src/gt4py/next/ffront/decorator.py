@@ -184,16 +184,18 @@ class _CompilableGTEntryPointMixin(Generic[ffront_stages.DSLDefinitionT]):
         | list[common.OffsetProviderType | common.OffsetProvider]
         | None = None,
         *,
-        field_block_sizes: Mapping[str, int] | None = None,
+        field_layouts: Mapping[str, int | None] | Sequence[Mapping[str, int | None]] | None = None,
         **static_args: list[xtyping.MaybeNestedInTuple[core_defs.Scalar]],
     ) -> Self:
         """
         Compiles the program or operator for the given combination of static arguments and offset
         provider type.
 
-        With the compilation option `blocked_fields`, `field_block_sizes` maps the field parameters
-        that will receive blocked fields (see `as_blocked_field`) to their block size; the variant
-        is compiled for that layout combination.
+        With the compilation option `blocked_fields`, `field_layouts` is one layout or a list of
+        layouts, each mapping the field parameters (or tuple elements, e.g. `"t[0]"`) that will
+        receive blocked fields (see `as_blocked_field`) to their block size; parameters not listed
+        receive ordinary fields. Every layout is compiled for every combination of offset provider
+        and static arguments.
 
         Note: Unlike `with_...` methods, this method does not return a new instance of the program,
         but adds the compiled variants to the current program instance.
@@ -230,7 +232,7 @@ class _CompilableGTEntryPointMixin(Generic[ffront_stages.DSLDefinitionT]):
         )
 
         self._compiled_programs.compile(
-            offset_providers=offset_provider, field_block_sizes=field_block_sizes, **static_args
+            offset_providers=offset_provider, field_layouts=field_layouts, **static_args
         )
         return self
 
