@@ -66,19 +66,28 @@ class _Stream:
         self.pending = 0
         self.error: BaseException | None = None
         self._executor: int | None = None
+        self._picked_up = threading.Event()
 
     def submit(self, func: Callable[..., Any], *args: Any) -> None:
         if _trace is not None:
             _record("submit", _label(func, args))
         with self._cond:
+            idle = self.pending == 0
             self.pending += 1
+        if idle:
+            self._picked_up.clear()
         self._queue.put((func, args))
+        if idle:
+            # An idle executor needs the GIL to start the call, which this thread would otherwise
+            # keep for up to a whole switch interval: wait until the executor has the item.
+            self._picked_up.wait()
 
     def execute(self) -> None:
         """Run queued calls on the current thread until `stop()` is reached."""
         self._executor = threading.get_ident()
         while True:
             item = self._queue.get()
+            self._picked_up.set()
             if item is _STOP:
                 return
             func, args = item
