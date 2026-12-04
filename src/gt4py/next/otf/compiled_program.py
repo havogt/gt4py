@@ -489,6 +489,7 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
     def call_plans(self) -> call_plan.ProgramCallPlans | None:
         if (
             not config.CALL_PLANS
+            or config.CALL_PLANS_MAX <= 0
             or self._is_generic
             or self._primitive_values_extractor is not None
             or self.argument_descriptor_mapping is None

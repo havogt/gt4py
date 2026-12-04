@@ -108,10 +108,14 @@ class ProgramCallPlans:
             # A field object is often rebuilt per call around the same buffer and domain (a
             # wrapper or view), which describe the argument vector entries just as well.
             *map(_field_key, fields(values)),
-            *[tuple(map(_field_key, _leaves(t))) for t in tuples(values)],
+            *map(_tuple_key, tuples(values)),
             *static(values),
-            # a value of another type is a miss, so that the call path validates it
-            *map(type, patched(values)),
+            # a value of another type is a miss, so that the call path validates it; a Python int
+            # is typed int32 or int64 by its value
+            *[
+                (c, -(2**31) <= v < 2**31) if (c := v.__class__) is int else c
+                for v in patched(values)
+            ],
         )
 
     def _make_getters(self, n_args: int, kwarg_names: tuple[str, ...]) -> tuple[Callable, ...]:
@@ -181,8 +185,12 @@ class ProgramCallPlans:
         replay = program.make_replay(patches)
         if replay is None:
             return
-        if len(self.plans) >= config.CALL_PLANS_MAX:
-            self.plans.pop(next(iter(self.plans)), None)
+        while self.plans and len(self.plans) >= config.CALL_PLANS_MAX:
+            try:
+                oldest = next(iter(self.plans))
+            except (RuntimeError, StopIteration):  # a weakref callback evicted a plan meanwhile
+                continue
+            self.plans.pop(oldest, None)
         self.plans[key] = (replay, self._references(key, args, kwargs, offset_provider))
         stats["plans"] += 1
 
@@ -223,6 +231,10 @@ def _field_key(field: Any) -> tuple[type, int, int]:
         id(getattr(field, "_ndarray", field)),
         id(getattr(field, "_domain", None)),
     )
+
+
+def _tuple_key(value: tuple) -> tuple:
+    return tuple(_tuple_key(v) if isinstance(v, tuple) else _field_key(v) for v in value)
 
 
 def _leaves(value: Any) -> Iterator[Any]:

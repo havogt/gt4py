@@ -160,6 +160,13 @@ def test_miss_on_scalar_of_other_type(args):
     assert plans.key(tuple(args), {}, {}) != key
 
 
+def test_miss_on_int_beyond_int32(args):
+    plans = make_plans()
+    key = add(plans, args)
+    args[3] = 2**31
+    assert plans.key(tuple(args), {}, {}) != key
+
+
 def test_plan_holds_no_arguments_and_is_evicted_with_them(args):
     plans = make_plans()
     buffer = weakref.ref(args[0].ndarray)
@@ -231,6 +238,7 @@ def test_tuple_keyed_by_its_fields():
     assert key in plans.plans
     assert plans.key(((new_wrapper(t[0]), t[1]),), {}, {}) == key
     assert plans.key(((t[0], field()),), {}, {}) != key
+    assert plans.key((((t[0], t[1]),),), {}, {}) != key
     t[1]._set_buffer(np.ones(5))
     gc.collect()
     assert not plans.plans
