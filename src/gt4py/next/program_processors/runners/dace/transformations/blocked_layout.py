@@ -233,6 +233,7 @@ def _merge_tiles(
             state.scope_subgraph(m).replace(old, tile)
             m.map.params = [tile]
     inside = _inside(state, group)
+    in_group = set(inside).union(*(state.scope_subgraph(m).nodes() for m in group))
     new_map = dace_nodes.Map(
         f"block_loop_{first.map.label}",
         [tile],
@@ -297,9 +298,7 @@ def _merge_tiles(
         state.remove_node(mx)
 
     for a in inside:
-        foreign = [
-            e for e in state.out_edges(a) if state.entry_node(e.dst) is not ne and e.dst is not nx
-        ]
+        foreign = [e for e in state.out_edges(a) if e.dst not in in_group and e.dst is not nx]
         if not foreign:
             continue
         # an ordering dependency only: a memlet path between two nodes of the same data is a copy
@@ -309,6 +308,7 @@ def _merge_tiles(
         for e in foreign:
             state.add_edge(out, e.src_conn, e.dst, e.dst_conn, e.data)
             state.remove_edge(e)
+    assert all(n in in_group for n in state.scope_children()[ne] if n is not nx)
     dace.sdfg.propagation.propagate_memlets_state(sdfg, state)
     return ne
 
