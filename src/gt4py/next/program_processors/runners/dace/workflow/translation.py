@@ -37,6 +37,7 @@ def find_constant_symbols(
     offset_provider_type: common.OffsetProviderType,
     disable_field_origin_on_program_arguments: bool,
     unstructured_horizontal_has_unit_stride: bool,
+    static_field_domains: Optional[dict[str, common.Domain]] = None,
 ) -> dict[str, int]:
     """Helper function to find symbols to replace with constant values."""
     constant_symbols: dict[str, int] = {}
@@ -86,6 +87,14 @@ def find_constant_symbols(
             constant_symbols |= {
                 gtx_dace_args.range_start_symbol(name, dim).name: 0 for dim in field_type.dims
             }
+
+    if static_field_domains:
+        for name, _ in field_params:
+            if (domain := static_field_domains.get(name)) is None:
+                continue
+            for dim, r in zip(domain.dims, domain.ranges, strict=True):
+                constant_symbols[gtx_dace_args.range_start_symbol(name, dim).name] = r.start
+                constant_symbols[gtx_dace_args.range_stop_symbol(name, dim).name] = r.stop
 
     return constant_symbols
 
@@ -406,6 +415,22 @@ def _blocked_fields(args: arguments.CompileTimeArgs) -> dict[str, int]:
     return {k: v for name, d in context.items() for k, v in visit(name, d).items()}
 
 
+def _static_field_domains(args: arguments.CompileTimeArgs) -> dict[str, common.Domain]:
+    """Domain of each field argument, from the `FieldDomainDescriptor`s of `static_domains`."""
+
+    def visit(name: str, descriptor: Any) -> dict[str, common.Domain]:
+        if isinstance(descriptor, tuple):
+            return {
+                k: v for i, d in enumerate(descriptor) for k, v in visit(f"{name}_{i}", d).items()
+            }
+        if isinstance(descriptor, arguments.FieldDomainDescriptor):
+            return {name: descriptor.domain}
+        return {}
+
+    context = args.argument_descriptor_contexts.get(arguments.FieldDomainDescriptor, {})
+    return {k: v for name, d in context.items() for k, v in visit(name, d).items()}
+
+
 @dataclasses.dataclass(frozen=True)
 class DaCeTranslator(
     workflow.ChainableWorkflowMixin[
@@ -462,6 +487,7 @@ class DaCeTranslator(
         offset_provider: common.OffsetProvider,
         column_axis: Optional[common.Dimension],
         blocked_fields: Optional[dict[str, int]] = None,
+        static_field_domains: Optional[dict[str, common.Domain]] = None,
     ) -> dace.SDFG:
         offset_provider_type = common.offset_provider_to_type(offset_provider)
         on_gpu = self.device_type != core_defs.DeviceType.CPU
@@ -490,6 +516,7 @@ class DaCeTranslator(
             offset_provider_type,
             self.disable_field_origin_on_program_arguments,
             self.unstructured_horizontal_has_unit_stride,
+            static_field_domains,
         )
 
         if self.auto_optimize:
@@ -550,6 +577,7 @@ class DaCeTranslator(
             inp.args.offset_provider,  # TODO(havogt): should be offset_provider_type once the transformation don't require run-time info
             inp.args.column_axis,
             blocked_fields=_blocked_fields(inp.args),
+            static_field_domains=_static_field_domains(inp.args),
         )
 
         arg_types = inp.args.args
