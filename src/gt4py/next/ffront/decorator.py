@@ -365,6 +365,18 @@ class Program(_CompilableGTEntryPointMixin[ffront_stages.DSLProgramDef]):
             ),
         )
 
+    def _usable_call_plans(self) -> call_plan.ProgramCallPlans | None:
+        pool = self.__dict__.get("_compiled_programs")
+        plans = pool.call_plans if pool is not None and pool.compiled_programs else None
+        if plans is None or (
+            plans.disabled
+            or metrics.is_any_level_enabled()
+            or len(program_call_context.callbacks) != 1
+            or len(compiled_program.compiled_program_call_context.callbacks) != 1
+        ):
+            return None
+        return plans
+
     def __call__(
         self,
         *args: Any,
@@ -375,17 +387,9 @@ class Program(_CompilableGTEntryPointMixin[ffront_stages.DSLProgramDef]):
         if offset_provider is None:
             offset_provider = {}
 
-        pool = self.__dict__.get("_compiled_programs")
-        plans = pool.call_plans if pool is not None and pool.compiled_programs else None
-        if plans is not None and (
-            plans.disabled
-            or metrics.is_any_level_enabled()
-            or len(program_call_context.callbacks) != 1
-            or len(compiled_program.compiled_program_call_context.callbacks) != 1
-        ):
-            plans = None
+        plans = self._usable_call_plans()
         if plans is None and call_plan.ENABLED:
-            call_plan.count_skip(self, pool)
+            call_plan.count_skip(self, self.__dict__.get("_compiled_programs"))
         if plans is not None:
             plan_key = plans.key(args, kwargs, offset_provider)
             if (plan := plans.plans.get(plan_key)) is not None:
@@ -416,12 +420,22 @@ class Program(_CompilableGTEntryPointMixin[ffront_stages.DSLProgramDef]):
                 self._compiled_programs(
                     *args, **kwargs, offset_provider=offset_provider, enable_jit=enable_jit
                 )
+                if plans is None and call_plan.ENABLED:
+                    # a first call compiles or loads its variant, after which it can be replayed
+                    if (plans := self._usable_call_plans()) is not None:
+                        plan_key = plans.key(args, kwargs, offset_provider)
                 if plans is not None:
                     compiled = self._compiled_programs.lookup(
                         *args, offset_provider=offset_provider, **kwargs
                     )
                     if hasattr(compiled, "make_replay"):
-                        plans.add(plan_key, compiled, args, kwargs, offset_provider)
+                        plans.add(
+                            plan_key,
+                            typing.cast(call_plan.ReplayableProgram, compiled),
+                            args,
+                            kwargs,
+                            offset_provider,
+                        )
                     else:
                         plans.disabled = True
             elif isinstance(self.backend, next_backend.EmbeddedBackend):
