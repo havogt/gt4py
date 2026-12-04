@@ -133,9 +133,9 @@ class ProgramCallPlans:
         self._param_names = tuple(param_names)
         self._param_types = param_types
         self._static = static_names
-        # value: (replay, args, kwargs, offset_provider); the call's objects are kept alive so that
-        # the ids in the key cannot be reused by other objects
-        self.plans: dict[Hashable, tuple[Callable, Any, Any, Any]] = {}
+        # value: (replay, objects whose ids are in the key); keeping them alive keeps the ids from
+        # being reused. A field's buffer is kept on its own: the field can swap it (`_set_buffer`).
+        self.plans: dict[Hashable, tuple[Callable, Any]] = {}
         #: misses since the last hit; a program whose arguments never repeat stops building plans
         self.misses = 0
         self.disabled = False
@@ -151,16 +151,16 @@ class ProgramCallPlans:
         by_identity, by_buffer, by_value = getters
         values = (*args, *kwargs.values())
         return (
-            id(offset_provider),
             len(args),
             names,
+            # by entry, not by the mapping's identity: a mapping updated in place would otherwise
+            # replay the connectivities of the call that built the plan
+            tuple(offset_provider),
+            *map(id, offset_provider.values()),
             *map(id, by_identity(values)),
             # A field object is often rebuilt per call around the same buffer and domain (a
             # wrapper or view), which describe the argument vector entries just as well.
-            *[
-                (f.__class__, id(getattr(f, "_ndarray", f)), id(getattr(f, "_domain", None)))
-                for f in by_buffer(values)
-            ],
+            *[(f.__class__, *map(id, _buffer_and_domain(f))) for f in by_buffer(values)],
             *by_value(values),
         )
 
@@ -181,19 +181,22 @@ class ProgramCallPlans:
                     by_buffer.append(i)
             elif not isinstance(type_, ts.ScalarType):
                 by_identity.append(i)
-        self._key_names[(n_args, kwarg_names)] = (
-            "<offset_provider>",
-            "<n_args>",
-            "<kwarg names>",
-            *(names[i] for i in (*by_identity, *by_buffer, *by_value)),
+        self._key_names[(n_args, kwarg_names)] = tuple(
+            names[i] for i in (*by_identity, *by_buffer, *by_value)
         )
         return _items_getter(by_identity), _items_getter(by_buffer), _items_getter(by_value)
 
     def _count_churn(self, key: tuple[Any, ...]) -> None:
         newest = next(reversed(self.plans))
-        if len(newest) != len(key) or newest[1:3] != key[1:3]:
+        if len(newest) != len(key) or newest[:3] != key[:3]:
             return
-        names = self._key_names[(key[1], key[2])]
+        names = (
+            "<n_args>",
+            "<kwarg names>",
+            "<offset_provider keys>",
+            *(f"<offset_provider[{k!r}]>" for k in key[2]),
+            *self._key_names[(key[0], key[1])],
+        )
         counts = churn.setdefault(self._name, {})
         for name, old, new in zip(names, newest, key):
             if old != new:
@@ -260,8 +263,23 @@ class ProgramCallPlans:
             return
         if len(self.plans) >= MAX_PLANS_PER_PROGRAM:
             del self.plans[next(iter(self.plans))]
-        self.plans[key] = (replay, args, kwargs, offset_provider)
+        values = (*args, *kwargs.values())
+        by_buffer = (
+            self._getters[(len(args), tuple(kwargs))][1] if not FREEZE else _items_getter(())
+        )
+        self.plans[key] = (
+            replay,
+            (
+                values,
+                tuple(offset_provider.values()),
+                [_buffer_and_domain(f) for f in by_buffer(values)],
+            ),
+        )
         stats["plans"] += 1
+
+
+def _buffer_and_domain(field: Any) -> tuple[Any, Any]:
+    return getattr(field, "_ndarray", field), getattr(field, "_domain", None)
 
 
 def _items_getter(indices: Sequence[int]) -> Callable[[tuple[Any, ...]], tuple[Any, ...]]:
