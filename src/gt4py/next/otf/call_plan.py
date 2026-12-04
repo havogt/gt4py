@@ -60,13 +60,19 @@ Patch = tuple[bool, int | str, str, str]
 
 stats = {"hits": 0, "misses": 0, "plans": 0, "rejected": 0}
 rejections: dict[str, str] = {}
+#: program name -> parameter -> number of misses where this parameter's key item differed from the
+#: newest plan's (the parameters whose identity changes between calls)
+churn: dict[str, dict[str, int]] = {}
 
 if os.environ.get("GT4PY_CALL_PLANS_REPORT"):
 
     @atexit.register
     def _report() -> None:
         if stats["hits"] or stats["misses"]:  # compile worker processes call no programs
-            print(f"gt4py call plans: {stats}, rejected parameters: {rejections}", flush=True)
+            print(
+                f"gt4py call plans: {stats}, rejected parameters: {rejections}, churn: {churn}",
+                flush=True,
+            )
 
 
 class ReplayableProgram(Protocol):
@@ -80,6 +86,8 @@ class ProgramCallPlans:
 
     __slots__ = (
         "_getters",
+        "_key_names",
+        "_name",
         "_param_names",
         "_param_types",
         "_static",
@@ -90,10 +98,12 @@ class ProgramCallPlans:
 
     def __init__(
         self,
+        name: str,
         param_names: Sequence[str],
         param_types: dict[str, ts.TypeSpec],
         static_names: frozenset[str],
     ):
+        self._name = name
         self._param_names = tuple(param_names)
         self._param_types = param_types
         self._static = static_names
@@ -103,7 +113,8 @@ class ProgramCallPlans:
         #: misses since the last hit; a program whose arguments never repeat stops building plans
         self.misses = 0
         self.disabled = False
-        self._getters: dict[tuple[int, tuple[str, ...]], tuple[Callable, Callable]] = {}
+        self._getters: dict[tuple[int, tuple[str, ...]], tuple[Callable, Callable, Callable]] = {}
+        self._key_names: dict[tuple[int, tuple[str, ...]], tuple[str, ...]] = {}
 
     def key(self, args: tuple[Any, ...], kwargs: dict[str, Any], offset_provider: Any) -> Hashable:
         if FREEZE:
@@ -111,26 +122,56 @@ class ProgramCallPlans:
         names = tuple(kwargs)
         if (getters := self._getters.get((len(args), names))) is None:
             getters = self._getters[(len(args), names)] = self._make_getters(len(args), names)
-        by_identity, by_value = getters
+        by_identity, by_buffer, by_value = getters
         values = (*args, *kwargs.values())
         return (
             id(offset_provider),
             len(args),
             names,
             *map(id, by_identity(values)),
+            # A field object is often rebuilt per call around the same buffer and domain (a
+            # wrapper or view), which describe the argument vector entries just as well.
+            *[
+                (f.__class__, id(getattr(f, "_ndarray", f)), id(getattr(f, "_domain", None)))
+                for f in by_buffer(values)
+            ],
             *by_value(values),
         )
 
-    def _make_getters(self, n_args: int, kwarg_names: tuple[str, ...]) -> tuple[Callable, Callable]:
+    def _make_getters(
+        self, n_args: int, kwarg_names: tuple[str, ...]
+    ) -> tuple[Callable, Callable, Callable]:
         """Select the key items of one call signature: static scalars by value, non-static scalars
-        not at all (they are re-converted on replay), everything else by identity."""
-        by_identity, by_value = [], []
-        for i, name in enumerate((*self._param_names[:n_args], *kwarg_names)):
+        and 0-d fields not at all (they are re-converted on replay), fields by buffer and domain,
+        everything else by identity."""
+        by_identity, by_buffer, by_value = [], [], []
+        names = (*self._param_names[:n_args], *kwarg_names)
+        for i, name in enumerate(names):
+            type_ = self._param_types.get(name)
             if name in self._static:
                 by_value.append(i)
-            elif not isinstance(self._param_types.get(name), ts.ScalarType):
+            elif isinstance(type_, ts.FieldType):
+                if type_.dims:
+                    by_buffer.append(i)
+            elif not isinstance(type_, ts.ScalarType):
                 by_identity.append(i)
-        return _items_getter(by_identity), _items_getter(by_value)
+        self._key_names[(n_args, kwarg_names)] = (
+            "<offset_provider>",
+            "<n_args>",
+            "<kwarg names>",
+            *(names[i] for i in (*by_identity, *by_buffer, *by_value)),
+        )
+        return _items_getter(by_identity), _items_getter(by_buffer), _items_getter(by_value)
+
+    def _count_churn(self, key: tuple[Any, ...]) -> None:
+        newest = next(reversed(self.plans))
+        if len(newest) != len(key) or newest[1:3] != key[1:3]:
+            return
+        names = self._key_names[(key[1], key[2])]
+        counts = churn.setdefault(self._name, {})
+        for name, old, new in zip(names, newest, key):
+            if old != new:
+                counts[name] = counts.get(name, 0) + 1
 
     def _patch(self, is_kw: bool, src: int | str, name: str, value: Any) -> Patch | bool | None:
         """Return the patch for one argument, None if it needs none, False if plans can't handle it."""
@@ -161,6 +202,8 @@ class ProgramCallPlans:
         offset_provider: Any,
     ) -> None:
         self.misses += 1
+        if self.plans and key is not None:
+            self._count_churn(key)  # type: ignore[arg-type]  # a tuple unless FREEZE
         if self.misses > 4 * MAX_PLANS_PER_PROGRAM:
             self.disabled = True
             return
@@ -225,12 +268,13 @@ def _only_nd_fields(type_: ts.TypeSpec, value: Any) -> bool:
 
 
 def make_program_call_plans(
+    name: str,
     param_names: Sequence[str],
     param_types: dict[str, ts.TypeSpec],
     argument_descriptor_mapping: dict[type[arguments.ArgStaticDescriptor], Sequence[str]] | None,
 ) -> ProgramCallPlans | None:
     descriptors = argument_descriptor_mapping or {}
-    # field domains and layouts are fixed by the field identity, which is part of the key
+    # field domains and layouts are fixed by the field's buffer and domain, which are in the key
     if set(descriptors) - {
         arguments.StaticArg,
         arguments.FieldDomainDescriptor,
@@ -240,4 +284,4 @@ def make_program_call_plans(
     static = frozenset(descriptors.get(arguments.StaticArg, ()))
     if not static <= set(param_names):
         return None
-    return ProgramCallPlans(param_names, param_types, static)
+    return ProgramCallPlans(name, param_names, param_types, static)
