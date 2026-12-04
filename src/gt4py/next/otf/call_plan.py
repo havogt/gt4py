@@ -15,7 +15,6 @@ called through that vector directly; only the non-static scalars are re-converte
 
 from __future__ import annotations
 
-import atexit
 import functools
 import inspect
 import operator
@@ -30,8 +29,6 @@ from gt4py.next.type_system import type_specifications as ts
 
 
 ENABLED: bool = os.environ.get("GT4PY_CALL_PLANS", "0") not in ("0", "false", "False")
-#: Lower-bound experiment only: replay the first call's argument vector whatever is passed.
-FREEZE: bool = os.environ.get("GT4PY_CALL_PLANS", "0") == "freeze"
 
 MAX_PLANS_PER_PROGRAM = int(os.environ.get("GT4PY_CALL_PLANS_MAX", "8"))
 
@@ -58,47 +55,7 @@ SCALAR_TYPES: frozenset[type] = frozenset(
 #: where kind is "scalar" or "zero_dim_field".
 Patch = tuple[bool, int | str, str, str]
 
-stats = {"hits": 0, "misses": 0, "plans": 0, "rejected": 0}
-rejections: dict[str, str] = {}
-#: program name -> parameter -> number of misses where this parameter's key item differed from the
-#: newest plan's (the parameters whose identity changes between calls)
-churn: dict[str, dict[str, int]] = {}
-
-#: program name -> reason -> number of calls that did not look up a plan
-skips: dict[str, dict[str, int]] = {}
-
-
-def count_skip(program: Any, pool: Any) -> None:
-    from gt4py.next.instrumentation import hooks, metrics  # diagnostics only
-
-    if pool is None:
-        reason = "no compiled programs pool"
-    elif not pool.compiled_programs:
-        reason = "no compiled variant yet"
-    elif (plans := pool.call_plans) is None:
-        reason = "program not supported"
-    elif plans.disabled:
-        reason = "disabled after misses or a variant without replay"
-    elif metrics.is_any_level_enabled():
-        reason = "metrics enabled"
-    elif len(hooks.program_call_context.callbacks) != 1:
-        reason = f"program_call_context callbacks {hooks.program_call_context.callbacks}"
-    else:
-        reason = "compiled_program_call_context callbacks"
-    counts = skips.setdefault(program.definition_stage.definition.__name__, {})
-    counts[reason] = counts.get(reason, 0) + 1
-
-
-if os.environ.get("GT4PY_CALL_PLANS_REPORT"):
-
-    @atexit.register
-    def _report() -> None:
-        if stats["hits"] or stats["misses"] or skips:  # compile worker processes call no programs
-            print(
-                f"gt4py call plans: {stats}, rejected parameters: {rejections}, churn: {churn}, "
-                f"skips: {skips}",
-                flush=True,
-            )
+stats = {"hits": 0, "misses": 0, "plans": 0}
 
 
 class ReplayableProgram(Protocol):
@@ -112,8 +69,6 @@ class ProgramCallPlans:
 
     __slots__ = (
         "_getters",
-        "_key_names",
-        "_name",
         "_param_names",
         "_param_types",
         "_static",
@@ -124,12 +79,10 @@ class ProgramCallPlans:
 
     def __init__(
         self,
-        name: str,
         param_names: Sequence[str],
         param_types: dict[str, ts.TypeSpec],
         static_names: frozenset[str],
     ):
-        self._name = name
         self._param_names = tuple(param_names)
         self._param_types = param_types
         self._static = static_names
@@ -140,11 +93,8 @@ class ProgramCallPlans:
         self.misses = 0
         self.disabled = False
         self._getters: dict[tuple[int, tuple[str, ...]], tuple[Callable, Callable, Callable]] = {}
-        self._key_names: dict[tuple[int, tuple[str, ...]], tuple[str, ...]] = {}
 
     def key(self, args: tuple[Any, ...], kwargs: dict[str, Any], offset_provider: Any) -> Hashable:
-        if FREEZE:
-            return None
         names = tuple(kwargs)
         if (getters := self._getters.get((len(args), names))) is None:
             getters = self._getters[(len(args), names)] = self._make_getters(len(args), names)
@@ -181,26 +131,7 @@ class ProgramCallPlans:
                     by_buffer.append(i)
             elif not isinstance(type_, ts.ScalarType):
                 by_identity.append(i)
-        self._key_names[(n_args, kwarg_names)] = tuple(
-            names[i] for i in (*by_identity, *by_buffer, *by_value)
-        )
         return _items_getter(by_identity), _items_getter(by_buffer), _items_getter(by_value)
-
-    def _count_churn(self, key: tuple[Any, ...]) -> None:
-        newest = next(reversed(self.plans))
-        if len(newest) != len(key) or newest[:3] != key[:3]:
-            return
-        names = (
-            "<n_args>",
-            "<kwarg names>",
-            "<offset_provider keys>",
-            *(f"<offset_provider[{k!r}]>" for k in key[2]),
-            *self._key_names[(key[0], key[1])],
-        )
-        counts = churn.setdefault(self._name, {})
-        for name, old, new in zip(names, newest, key):
-            if old != new:
-                counts[name] = counts.get(name, 0) + 1
 
     def _patch(self, is_kw: bool, src: int | str, name: str, value: Any) -> Patch | bool | None:
         """Return the patch for one argument, None if it needs none, False if plans can't handle it."""
@@ -231,42 +162,29 @@ class ProgramCallPlans:
         offset_provider: Any,
     ) -> None:
         self.misses += 1
-        if self.plans and key is not None:
-            self._count_churn(key)  # type: ignore[arg-type]  # a tuple unless FREEZE
         if self.misses > 4 * MAX_PLANS_PER_PROGRAM:
             self.disabled = True
             return
         if len(args) > len(self._param_names):
-            stats["rejected"] += 1
             return
         patches: list[Patch] = []
         for is_kw, items in (
-            ()
-            if FREEZE
-            else (
-                (False, ((i, self._param_names[i], a) for i, a in enumerate(args))),
-                (True, ((k, k, v) for k, v in kwargs.items())),
-            )
+            (False, ((i, self._param_names[i], a) for i, a in enumerate(args))),
+            (True, ((k, k, v) for k, v in kwargs.items())),
         ):
             for src, name, value in items:
                 patch = self._patch(is_kw, src, name, value)
                 if patch is False:
-                    stats["rejected"] += 1
-                    rejections[name] = f"{type(value).__name__}: {self._param_types.get(name)}"
                     return
                 if patch is not None:
                     patches.append(patch)  # type: ignore[arg-type]
-        replay = program.make_replay([] if FREEZE else patches)
+        replay = program.make_replay(patches)
         if replay is None:
-            stats["rejected"] += 1
-            rejections["<make_replay>"] = type(program).__name__
             return
         if len(self.plans) >= MAX_PLANS_PER_PROGRAM:
             del self.plans[next(iter(self.plans))]
         values = (*args, *kwargs.values())
-        by_buffer = (
-            self._getters[(len(args), tuple(kwargs))][1] if not FREEZE else _items_getter(())
-        )
+        by_buffer = self._getters[(len(args), tuple(kwargs))][1]
         self.plans[key] = (
             replay,
             (
@@ -312,7 +230,6 @@ def _only_nd_fields(type_: ts.TypeSpec, value: Any) -> bool:
 
 
 def make_program_call_plans(
-    name: str,
     param_names: Sequence[str],
     param_types: dict[str, ts.TypeSpec],
     argument_descriptor_mapping: dict[type[arguments.ArgStaticDescriptor], Sequence[str]] | None,
@@ -324,4 +241,4 @@ def make_program_call_plans(
     static = frozenset(descriptors.get(arguments.StaticArg, ()))
     if not static <= set(param_names):
         return None
-    return ProgramCallPlans(name, param_names, param_types, static)
+    return ProgramCallPlans(param_names, param_types, static)

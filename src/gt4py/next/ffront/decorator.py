@@ -371,8 +371,6 @@ class Program(_CompilableGTEntryPointMixin[ffront_stages.DSLProgramDef]):
             offset_provider = {}
 
         plans = self._usable_call_plans()
-        if plans is None and call_plan.ENABLED:
-            call_plan.count_skip(self, self.__dict__.get("_compiled_programs"))
         if plans is not None:
             plan_key = plans.key(args, kwargs, offset_provider)
             if (plan := plans.plans.get(plan_key)) is not None:

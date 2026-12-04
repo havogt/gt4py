@@ -39,7 +39,6 @@ class FakeProgram:
 
 def make_plans(static=()):
     plans = call_plan.make_program_call_plans(
-        "testee",
         list(PARAM_TYPES),
         PARAM_TYPES,
         {arguments.StaticArg: static} if static else {},
@@ -198,7 +197,7 @@ def test_unsupported_descriptor():
 
     assert (
         call_plan.make_program_call_plans(
-            "testee", list(PARAM_TYPES), PARAM_TYPES, {OtherDescriptor: ("a",)}
+            list(PARAM_TYPES), PARAM_TYPES, {OtherDescriptor: ("a",)}
         )
         is None
     )

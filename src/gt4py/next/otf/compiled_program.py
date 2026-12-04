@@ -496,7 +496,6 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
             return None
         func_type = self.program_type.definition
         return call_plan.make_program_call_plans(
-            self.definition_stage.definition.__name__,
             list(func_type.pos_or_kw_args),
             dict(func_type.pos_or_kw_args),
             self.argument_descriptor_mapping,
