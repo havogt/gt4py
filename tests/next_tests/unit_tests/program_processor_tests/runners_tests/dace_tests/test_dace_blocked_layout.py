@@ -12,10 +12,12 @@ import numpy as np
 import pytest
 
 from gt4py import next as gtx
-from gt4py.next import errors, neighbor_sum
+from gt4py.next import config, errors, neighbor_sum
 from gt4py.next.instrumentation import hooks
+from gt4py.next.otf import runners
 from gt4py.next.program_processors.runners import gtfn
 from gt4py.next.program_processors.runners.dace import make_dace_backend
+from gt4py.next.program_processors.runners.dace.transformations import blocked_layout
 
 
 Cell = gtx.Dimension("Cell")
@@ -125,6 +127,26 @@ def _xp(gpu: bool):
     "blocked", [("vn", "w", *OUTPUTS), ("vn", "s_out"), ("w", "c_out", "vn_out", "vn_copy")]
 )
 def test_blocked_fields(block_size, blocked, gpu):
+    _check_blocked_fields(block_size, blocked, gpu)
+
+
+@pytest.mark.parametrize("block_size", [4, 32])
+def test_fused_block_loops(block_size, monkeypatch, request):
+    monkeypatch.setenv("GT4PY_DACE_BLOCK_LOOP_FUSION", "1")
+    # translate in this process, where `_merge_tiles` is patched
+    monkeypatch.setattr(config, "BUILD_JOBS_MODE", config.BuildJobsMode.SERIAL)
+    runners.reset_default_runner()
+    request.addfinalizer(runners.reset_default_runner)
+    merged = []
+    merge_tiles = blocked_layout._merge_tiles
+    monkeypatch.setattr(
+        blocked_layout, "_merge_tiles", lambda *args: merged.append(args) or merge_tiles(*args)
+    )
+    _check_blocked_fields(block_size, ("vn", "w", *OUTPUTS), gpu=False)
+    assert merged
+
+
+def _check_blocked_fields(block_size, blocked, gpu):
     n_cells, n_lev = 100, 7
     n_edges = 3 * n_cells // 2
     rng = np.random.default_rng(0)

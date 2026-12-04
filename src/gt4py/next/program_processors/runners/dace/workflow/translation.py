@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from typing import Any, Final, Literal, Optional
 
 import dace
@@ -427,6 +428,9 @@ class DaCeTranslator(
 
     disable_field_origin_on_program_arguments: bool = False
     use_max_domain_range_on_unstructured_shift: bool | None = None
+    fuse_block_loops: bool = dataclasses.field(
+        default_factory=lambda: os.environ.get("GT4PY_DACE_BLOCK_LOOP_FUSION", "0") == "1"
+    )
 
     def __post_init__(self) -> None:
         if self.auto_optimize_args and (
@@ -520,7 +524,9 @@ class DaCeTranslator(
             )
 
         if blocked_fields:
-            gtx_transformations.gt_apply_blocked_layout(sdfg, blocked_fields, gpu=on_gpu)
+            gtx_transformations.gt_apply_blocked_layout(
+                sdfg, blocked_fields, gpu=on_gpu, fuse_block_loops=self.fuse_block_loops
+            )
 
         if self.async_sdfg_call:
             make_sdfg_call_async(sdfg, on_gpu)

@@ -16,6 +16,7 @@ every horizontal index `h` of an access is replaced by `(h // P) * block_stride 
 from __future__ import annotations
 
 import ast
+import copy
 from collections.abc import Mapping
 from typing import Any
 
@@ -30,7 +31,10 @@ from gt4py.next.program_processors.runners.dace.transformations import simplify 
 
 
 def gt_apply_blocked_layout(
-    sdfg: dace.SDFG, blocked_fields: Mapping[str, int], gpu: bool = False
+    sdfg: dace.SDFG,
+    blocked_fields: Mapping[str, int],
+    gpu: bool = False,
+    fuse_block_loops: bool = False,
 ) -> None:
     """Rewrite all accesses to the given field arguments (name -> block size) for the blocked layout.
 
@@ -38,7 +42,8 @@ def gt_apply_blocked_layout(
     stride `P * nlev`, both known at compile time. Blocked fields have zero horizontal origin.
     On CPU, top-level maps that access a blocked field at their horizontal index are first tiled
     in blocks of the block size, aligned to the blocks of the field, so that these accesses are
-    affine in the horizontal index inside a block.
+    affine in the horizontal index inside a block. With `fuse_block_loops`, the tiled maps of a
+    state are then fused into one loop over blocks.
     """
     blocked = {name: p for name, p in blocked_fields.items() if name in sdfg.arrays}
     constants: dict[str, Any] = {}
@@ -61,7 +66,12 @@ def gt_apply_blocked_layout(
         for name in _blockable_transients(sdfg):
             _set_blocked_shape(sdfg, name, block_size)
             blocked[name] = block_size
+        if fuse_block_loops:
+            for name in blocked:
+                _range_copies_to_maps(sdfg, name)
         _tile_horizontal_maps(sdfg, blocked, block_size)
+        if fuse_block_loops:
+            _fuse_block_loops(sdfg, blocked, block_size)
     block_strides = {}
     for name, block_size in blocked.items():
         block_stride = gtx_dace_args.block_stride_symbol(name)
@@ -117,6 +127,307 @@ def _blockable_transients(sdfg: dace.SDFG) -> list[str]:
     return sorted(horizontal - excluded)
 
 
+def _tile_entries(state: dace.SDFGState) -> list[dace_nodes.MapEntry]:
+    return [
+        n
+        for n in state.nodes()
+        if isinstance(n, dace_nodes.MapEntry)
+        and state.entry_node(n) is None
+        and len(n.map.params) == 1
+        and n.map.params[0].startswith(_TILE_PREFIX)
+    ]
+
+
+def _block_offset(r: Any, tile: sympy.Symbol) -> tuple[Any, Any]:
+    """`(begin - tile, end - tile)` of a horizontal range inside a tile, clamps dropped."""
+
+    def unclamp(x: Any) -> Any:
+        x = dace.symbolic.pystr_to_symbolic(x)
+        if isinstance(x, dace.symbolic.SymExpr):
+            x = x.expr
+        return x.replace(
+            lambda y: isinstance(y, (sympy.Max, sympy.Min)) and tile in y.free_symbols,
+            lambda y: next(a for a in y.args if tile in a.free_symbols),
+        )
+
+    return sympy.simplify(unclamp(r[0]) - tile), sympy.simplify(unclamp(r[1]) - tile)
+
+
+def _rows_in_tile(subset: Any, tile: sympy.Symbol, block_size: int) -> Any:
+    """The tile-independent origin `c` if the subset's rows lie in `[tile + c, tile + c + P)`."""
+    if not isinstance(subset, dace_subsets.Range):
+        return None
+    b, e = _block_offset(subset.ranges[0], tile)
+    kb, cb = b.as_coeff_Add()
+    ke, ce = e.as_coeff_Add()
+    if tile in cb.free_symbols or cb != ce or not (0 <= int(kb) <= int(ke) < block_size):
+        return None
+    return cb
+
+
+def _inside(state: dace.SDFGState, group: list[dace_nodes.MapEntry]) -> set[dace_nodes.AccessNode]:
+    """Access nodes written only by the group and read by it: they move into the merged map."""
+    members = set(group) | {state.exit_node(m) for m in group}
+    return {
+        n
+        for n in state.nodes()
+        if isinstance(n, dace_nodes.AccessNode)
+        and state.in_degree(n) > 0
+        and all(e.src in members for e in state.in_edges(n))
+        and any(e.dst in members for e in state.out_edges(n))
+    }
+
+
+def _is_convex(state: dace.SDFGState, group: list[dace_nodes.MapEntry]) -> bool:
+    """Whether no path leaves the group and its inside access nodes and comes back to them."""
+    inside = _inside(state, group)
+    targets = set(group) | inside
+    merged = targets | {state.exit_node(m) for m in group}
+    frontier = [
+        e.dst for n in merged - set(group) for e in state.out_edges(n) if e.dst not in merged
+    ]
+    seen: set[dace_nodes.Node] = set()
+    while frontier:
+        node = frontier.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node in targets:
+            return False
+        frontier.extend(e.dst for e in state.out_edges(node))
+    return True
+
+
+def _group_is_in_block(
+    state: dace.SDFGState, group: list[dace_nodes.MapEntry], block_size: int
+) -> bool:
+    """Whether every tile accesses only its own rows of the data the group writes."""
+    written = {
+        e.data.data
+        for m in group
+        for e in state.out_edges(state.exit_node(m))
+        if not e.data.is_empty()
+    }
+    origins: dict[str, Any] = {}
+    for m in group:
+        tile = dace.symbol(m.map.params[0])
+        mx = state.exit_node(m)
+        edges = [*state.out_edges(m), *state.in_edges(mx)]
+        for e in edges:
+            if e.data.is_empty() or e.data.data not in written:
+                continue
+            origin = _rows_in_tile(e.data.subset, tile, block_size)
+            if origin is None or origins.setdefault(e.data.data, origin) != origin:
+                return False
+    return True
+
+
+def _merge_tiles(
+    sdfg: dace.SDFG, state: dace.SDFGState, group: list[dace_nodes.MapEntry]
+) -> dace_nodes.MapEntry:
+    first = group[0]
+    tile = first.map.params[0]
+    for m in group[1:]:
+        old = m.map.params[0]
+        if old != tile:
+            state.scope_subgraph(m).replace(old, tile)
+            m.map.params = [tile]
+    inside = _inside(state, group)
+    new_map = dace_nodes.Map(
+        f"block_loop_{first.map.label}",
+        [tile],
+        copy.deepcopy(first.map.range),
+        schedule=first.map.schedule,
+    )
+    ne, nx = dace_nodes.MapEntry(new_map), dace_nodes.MapExit(new_map)
+    state.add_nodes_from([ne, nx])
+    counter = [0]
+
+    def conn() -> str:
+        counter[0] += 1
+        name = f"blk_{counter[0]}"
+        return name
+
+    for m in group:
+        mx = state.exit_node(m)
+        for e in list(state.in_edges(m)):
+            paired = (
+                [oe for oe in state.out_edges(m) if oe.src_conn == "OUT_" + e.dst_conn[3:]]
+                if e.dst_conn
+                else [oe for oe in state.out_edges(m) if oe.src_conn is None]
+            )
+            if e.src in inside:
+                for oe in paired:
+                    state.add_edge(e.src, None, oe.dst, oe.dst_conn, copy.deepcopy(oe.data))
+            elif e.dst_conn:
+                c = conn()
+                ne.add_in_connector("IN_" + c)
+                ne.add_out_connector("OUT_" + c)
+                state.add_edge(e.src, e.src_conn, ne, "IN_" + c, copy.deepcopy(e.data))
+                for oe in paired:
+                    state.add_edge(ne, "OUT_" + c, oe.dst, oe.dst_conn, copy.deepcopy(oe.data))
+            else:
+                state.add_edge(e.src, e.src_conn, ne, None, dace.Memlet())
+                for oe in paired:
+                    state.add_edge(ne, None, oe.dst, oe.dst_conn, dace.Memlet())
+        for oe in state.out_edges(m):
+            if oe.src_conn is None and not state.in_edges(m):
+                state.add_edge(ne, None, oe.dst, oe.dst_conn, dace.Memlet())
+        for e in list(state.out_edges(mx)):
+            paired = (
+                [ie for ie in state.in_edges(mx) if ie.dst_conn == "IN_" + e.src_conn[4:]]
+                if e.src_conn
+                else [ie for ie in state.in_edges(mx) if ie.dst_conn is None]
+            )
+            if e.dst in inside:
+                for ie in paired:
+                    state.add_edge(ie.src, ie.src_conn, e.dst, e.dst_conn, copy.deepcopy(ie.data))
+            elif e.src_conn:
+                c = conn()
+                nx.add_in_connector("IN_" + c)
+                nx.add_out_connector("OUT_" + c)
+                for ie in paired:
+                    state.add_edge(ie.src, ie.src_conn, nx, "IN_" + c, copy.deepcopy(ie.data))
+                state.add_edge(nx, "OUT_" + c, e.dst, e.dst_conn, copy.deepcopy(e.data))
+            else:
+                for ie in paired:
+                    state.add_edge(ie.src, ie.src_conn, nx, None, dace.Memlet())
+                state.add_edge(nx, None, e.dst, e.dst_conn, dace.Memlet())
+        state.remove_node(m)
+        state.remove_node(mx)
+
+    for a in inside:
+        foreign = [
+            e for e in state.out_edges(a) if state.entry_node(e.dst) is not ne and e.dst is not nx
+        ]
+        if not foreign:
+            continue
+        # an ordering dependency only: a memlet path between two nodes of the same data is a copy
+        out = state.add_access(a.data)
+        state.add_edge(a, None, nx, None, dace.Memlet())
+        state.add_edge(nx, None, out, None, dace.Memlet())
+        for e in foreign:
+            state.add_edge(out, e.src_conn, e.dst, e.dst_conn, e.data)
+            state.remove_edge(e)
+    dace.sdfg.propagation.propagate_memlets_state(sdfg, state)
+    return ne
+
+
+def _shift_h(subset: Any, tile: sympy.Symbol) -> Any:
+    ranges = list(subset.ranges)
+    b, e, st = ranges[0]
+    ranges[0] = (b - tile, e - tile, st)
+    return dace_subsets.Range(ranges)
+
+
+def _localize(sdfg: dace.SDFG, name: str, tile: dace.symbol, block_size: int) -> None:
+    """Make `name` a per-block buffer `(P, nlev)` indexed by `h - tile`, also in nested SDFGs."""
+    desc = sdfg.arrays[name]
+    shape = (block_size, *desc.shape[1:])
+    strides = (1, *(block_size,) * (len(shape) - 1))
+    total = block_size * (desc.shape[1] if len(shape) > 1 else 1)
+    desc.set_shape(shape, strides=strides[: len(shape)], total_size=total)
+    if desc.transient:
+        desc.lifetime = dace.dtypes.AllocationLifetime.Scope
+        desc.storage = dace.dtypes.StorageType.Default
+    for state in sdfg.states():
+        for edge in state.edges():
+            m = edge.data
+            if m.is_empty():
+                continue
+            src_is = isinstance(edge.src, dace_nodes.AccessNode) and edge.src.data == name
+            dst_is = isinstance(edge.dst, dace_nodes.AccessNode) and edge.dst.data == name
+            if m.data == name:
+                nested = [
+                    (n, c)
+                    for n, c in ((edge.dst, edge.dst_conn), (edge.src, edge.src_conn))
+                    if isinstance(n, dace_nodes.NestedSDFG)
+                ]
+                if nested and len(nested[0][0].sdfg.arrays[nested[0][1]].shape) == len(shape):
+                    nsdfg_node, c = nested[0]
+                    m.subset = dace_subsets.Range.from_array(desc)
+                    if tile.name not in nsdfg_node.sdfg.symbols:
+                        nsdfg_node.sdfg.add_symbol(tile.name, tile.dtype)
+                    nsdfg_node.symbol_mapping[tile.name] = tile
+                    _localize(nsdfg_node.sdfg, c, tile, block_size)
+                else:
+                    m.subset = _shift_h(m.subset, tile)
+            elif (src_is or dst_is) and m.other_subset is not None:
+                m.other_subset = _shift_h(m.other_subset, tile)
+
+
+def _fuse_block_loops(sdfg: dace.SDFG, blocked: dict[str, int], block_size: int) -> None:
+    """Fuse the tiled maps of a state into one loop over blocks, like ICON's `DO jb` loop.
+
+    Maps are merged in topological order while no other node lies between them and every access
+    to data written by the group stays inside the block of the tile. Transients that are then
+    only accessed inside the merged loop become per-block buffers.
+    """
+    for state in sdfg.states():
+        tiles = _tile_entries(state)
+        if len(tiles) < 2:
+            continue
+        order = {n: i for i, n in enumerate(dace.sdfg.utils.dfs_topological_sort(state))}
+        tiles.sort(key=order.__getitem__)
+        merged: list[dace_nodes.MapEntry] = []
+        used: set[dace_nodes.MapEntry] = set()
+        for i, first in enumerate(tiles):
+            if first in used:
+                continue
+            group = [first]
+            for cand in tiles[i + 1 :]:
+                if cand in used or cand.map.range != first.map.range:
+                    continue
+                if not _is_convex(state, [*group, cand]):
+                    continue
+                if not _group_is_in_block(state, [*group, cand], block_size):
+                    continue
+                group.append(cand)
+            if len(group) > 1:
+                used |= set(group)
+                merged.append((group))
+        for group in merged:
+            ne = _merge_tiles(sdfg, state, group)
+            tile = dace.symbol(ne.map.params[0])
+            for name in sorted(
+                {
+                    n.data
+                    for n in state.scope_subgraph(ne).nodes()
+                    if isinstance(n, dace_nodes.AccessNode)
+                }
+            ):
+                if name not in blocked or not sdfg.arrays[name].transient:
+                    continue
+                nodes = [
+                    (st, n)
+                    for st in sdfg.states()
+                    for n in st.nodes()
+                    if isinstance(n, dace_nodes.AccessNode) and n.data == name
+                ]
+                if all(
+                    st is state and state.entry_node(n) is not None and _outermost(state, n) is ne
+                    for st, n in nodes
+                ):
+                    if any(name in ise.data.free_symbols for ise in sdfg.all_interstate_edges()):
+                        continue
+                    if any(
+                        _rows_in_tile(e.data.subset, tile, block_size) != 0
+                        for e in state.scope_subgraph(ne).edges()
+                        if e.data.data == name and tile.name in e.data.subset.free_symbols
+                    ):
+                        continue
+                    _localize(sdfg, name, tile, block_size)
+                    blocked.pop(name, None)
+            dace.sdfg.propagation.propagate_memlets_state(sdfg, state)
+
+
+def _outermost(state: dace.SDFGState, node: dace_nodes.Node) -> dace_nodes.Node | None:
+    scope = state.entry_node(node)
+    while scope is not None and state.entry_node(scope) is not None:
+        scope = state.entry_node(scope)
+    return scope
+
+
 def _set_blocked_shape(
     sdfg: dace.SDFG, name: str, block_size: int, _visited: set[tuple[int, str]] | None = None
 ) -> None:
@@ -163,6 +474,22 @@ def _horizontal_param(map_entry: dace_nodes.MapEntry) -> str | None:
     return params[0] if len(params) == 1 else None
 
 
+def _blocked_h_param(
+    state: dace.SDFGState, map_entry: dace_nodes.MapEntry, blocked: Mapping[str, int]
+) -> str | None:
+    """The map parameter that is the horizontal index of every blocked field access, if any."""
+    names = {
+        str(e.data.subset.ranges[0][0])
+        for e in state.scope_subgraph(map_entry).edges()
+        if e.data.data in blocked
+        and isinstance(e.data.subset, dace_subsets.Range)
+        and _is_h_point(e.data.subset)
+    }
+    if len(names) == 1 and (name := names.pop()) in map_entry.map.params:
+        return name
+    return None
+
+
 def _is_multiple(value: Any, block_size: int) -> bool:
     value = dace.symbolic.pystr_to_symbolic(value)
     return bool(value.is_Integer and int(value) % block_size == 0)
@@ -175,7 +502,7 @@ def _tile_horizontal_maps(sdfg: dace.SDFG, blocked: Mapping[str, int], block_siz
             for n in state.nodes()
             if isinstance(n, dace_nodes.MapEntry) and state.entry_node(n) is None
         ]:
-            param = _horizontal_param(me)
+            param = _horizontal_param(me) or _blocked_h_param(state, me, blocked)
             if param is None:
                 continue
             uses_blocked = any(
@@ -269,7 +596,7 @@ def _enclosing_tile(state: dace.SDFGState, node: dace_nodes.Node, param: str) ->
             if (
                 outer is not None
                 and len(outer.map.params) == 1
-                and outer.map.params[0] == f"{_TILE_PREFIX}_{param}"
+                and outer.map.params[0].startswith(_TILE_PREFIX)
             ):
                 return dace.symbol(outer.map.params[0])
             return None
