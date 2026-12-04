@@ -194,8 +194,12 @@ def make_program_call_plans(
     argument_descriptor_mapping: dict[type[arguments.ArgStaticDescriptor], Sequence[str]] | None,
 ) -> ProgramCallPlans | None:
     descriptors = argument_descriptor_mapping or {}
-    # field domains are fixed by the field identity, which is part of the key
-    if set(descriptors) - {arguments.StaticArg, arguments.FieldDomainDescriptor}:
+    # field domains and layouts are fixed by the field identity, which is part of the key
+    if set(descriptors) - {
+        arguments.StaticArg,
+        arguments.FieldDomainDescriptor,
+        arguments.FieldLayoutDescriptor,
+    }:
         return None
     static = frozenset(descriptors.get(arguments.StaticArg, ()))
     if not static <= set(param_names):
