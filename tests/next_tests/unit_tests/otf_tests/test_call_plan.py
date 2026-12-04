@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from gt4py import next as gtx
-from gt4py.next import common
+from gt4py.next import common, config
 from gt4py.next.otf import arguments, call_plan
 from gt4py.next.type_system import type_specifications as ts
 
@@ -163,7 +163,7 @@ def test_plan_keeps_keyed_objects_alive(args):
 
 
 def test_lru_eviction(args, monkeypatch):
-    monkeypatch.setattr(call_plan, "MAX_PLANS_PER_PROGRAM", 2)
+    monkeypatch.setattr(config, "CALL_PLANS_MAX", 2)
     plans = make_plans()
     keys = []
     for _ in range(3):
@@ -173,7 +173,7 @@ def test_lru_eviction(args, monkeypatch):
 
 
 def test_disabled_after_misses(args, monkeypatch):
-    monkeypatch.setattr(call_plan, "MAX_PLANS_PER_PROGRAM", 2)
+    monkeypatch.setattr(config, "CALL_PLANS_MAX", 2)
     plans = make_plans()
     for _ in range(4 * 2):
         args[0] = field()

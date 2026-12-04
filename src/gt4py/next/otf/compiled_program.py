@@ -488,7 +488,7 @@ class CompiledProgramsPool(Generic[ffront_stages.DSLDefinitionT]):
     @functools.cached_property
     def call_plans(self) -> call_plan.ProgramCallPlans | None:
         if (
-            not call_plan.ENABLED
+            not config.CALL_PLANS
             or self._is_generic
             or self._primitive_values_extractor is not None
             or self.argument_descriptor_mapping is None

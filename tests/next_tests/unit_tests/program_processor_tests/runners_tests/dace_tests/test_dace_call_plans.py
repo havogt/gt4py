@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from gt4py import next as gtx
-from gt4py.next import astype, common
+from gt4py.next import astype, common, config
 from gt4py.next.instrumentation import hooks, metrics
 from gt4py.next.otf import call_plan
 from gt4py.next.program_processors.runners.dace import run_dace_cpu
@@ -66,7 +66,7 @@ def e2v_sum(v: gtx.Field[[Vertex], gtx.float64], out: gtx.Field[[Edge], gtx.floa
 
 @pytest.fixture
 def stats(monkeypatch):
-    monkeypatch.setattr(call_plan, "ENABLED", True)
+    monkeypatch.setattr(config, "CALL_PLANS", True)
     stats = dict.fromkeys(call_plan.stats, 0)
     monkeypatch.setattr(call_plan, "stats", stats)
     return stats
@@ -191,7 +191,7 @@ def test_disabled_by_hooks(testee, stats):
 
 
 def test_disabled_after_misses(testee, stats, monkeypatch):
-    monkeypatch.setattr(call_plan, "MAX_PLANS_PER_PROGRAM", 1)
+    monkeypatch.setattr(config, "CALL_PLANS_MAX", 1)
     for i in range(5):
         call_axpy(testee, field(np.arange(SIZE) + i), 2.0, zero_dim(1.0), field(np.zeros(SIZE)))
     assert testee._compiled_programs.call_plans.disabled

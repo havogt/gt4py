@@ -18,19 +18,15 @@ from __future__ import annotations
 import functools
 import inspect
 import operator
-import os
 from collections.abc import Callable, Hashable, Sequence
 from typing import Any, Protocol
 
 import numpy as np
 
+from gt4py.next import config
 from gt4py.next.otf import arguments
 from gt4py.next.type_system import type_specifications as ts
 
-
-ENABLED: bool = os.environ.get("GT4PY_CALL_PLANS", "0") not in ("0", "false", "False")
-
-MAX_PLANS_PER_PROGRAM = int(os.environ.get("GT4PY_CALL_PLANS_MAX", "8"))
 
 SCALAR_TYPES: frozenset[type] = frozenset(
     {
@@ -162,7 +158,7 @@ class ProgramCallPlans:
         offset_provider: Any,
     ) -> None:
         self.misses += 1
-        if self.misses > 4 * MAX_PLANS_PER_PROGRAM:
+        if self.misses > 4 * config.CALL_PLANS_MAX:
             self.disabled = True
             return
         if len(args) > len(self._param_names):
@@ -181,7 +177,7 @@ class ProgramCallPlans:
         replay = program.make_replay(patches)
         if replay is None:
             return
-        if len(self.plans) >= MAX_PLANS_PER_PROGRAM:
+        if len(self.plans) >= config.CALL_PLANS_MAX:
             del self.plans[next(iter(self.plans))]
         values = (*args, *kwargs.values())
         by_buffer = self._getters[(len(args), tuple(kwargs))][1]

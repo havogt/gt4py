@@ -27,6 +27,7 @@ from gt4py.eve import xtyping
 from gt4py.next import (
     backend as next_backend,
     common,
+    config,
     custom_layout_allocators as next_allocators,
     errors,
     utils,
@@ -401,7 +402,7 @@ class Program(_CompilableGTEntryPointMixin[ffront_stages.DSLProgramDef]):
                 self._compiled_programs(
                     *args, **kwargs, offset_provider=offset_provider, enable_jit=enable_jit
                 )
-                if plans is None and call_plan.ENABLED:
+                if plans is None and config.CALL_PLANS:
                     # a first call compiles or loads its variant, after which it can be replayed
                     if (plans := self._usable_call_plans()) is not None:
                         plan_key = plans.key(args, kwargs, offset_provider)
