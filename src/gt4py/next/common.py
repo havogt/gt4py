@@ -649,10 +649,29 @@ class Domain(Sequence[NamedRange[_Rng]], Generic[_Rng]):
 
         return Domain(dims=dims, ranges=ranges)
 
+    # A domain is part of the variant key of a compiled program, hashed and compared on every
+    # call; the generated dataclass methods recurse into every dimension and range in Python.
+    def __hash__(self) -> int:
+        try:
+            return self.__dict__["_hash"]
+        except KeyError:
+            result = hash((self.dims, self.ranges))
+            object.__setattr__(self, "_hash", result)
+            return result
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        assert isinstance(other, Domain)
+        return hash(self) == hash(other) and self.dims == other.dims and self.ranges == other.ranges
+
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-        # remove cached property
+        # remove cached property and the cached hash, which is per process (string hashing)
         state.pop("slice_at", None)
+        state.pop("_hash", None)
         return state
 
 
