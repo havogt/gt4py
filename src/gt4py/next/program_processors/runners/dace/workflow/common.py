@@ -129,6 +129,17 @@ def set_dace_config(
             value=f"-fPIC {dbginfo} -O3 -march=native -Wno-unused-parameter",
         )
 
+    if gtx_config.CALL_PLANS_CUDA_GRAPHS and device_type == core_defs.DeviceType.CUDA:
+        # dace launches on the null stream, and only the per-thread one can be captured
+        dace.Config.set(
+            "compiler.cuda.args",
+            value=f"{dace.Config.get('compiler', 'cuda', 'args')} --default-stream per-thread",
+        )
+        dace.Config.set(
+            "compiler.cpu.args",
+            value=f"{dace.Config.get('compiler', 'cpu', 'args')} -DCUDA_API_PER_THREAD_DEFAULT_STREAM=1",
+        )
+
     # By design, we do not allow converting Memlets to Maps during code generation.
     #  If needed, Memles are converted to Maps explicitly by gt4py in the `gt_auto_optimize`
     #  pipeline, so that the iteration order is configured correctly for the GPU device.
