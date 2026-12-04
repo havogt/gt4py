@@ -105,7 +105,7 @@ dependencies = [
   'dace==2.0.0b2',
   'deepdiff>=8.1.0',
   'devtools>=0.6',
-  "filelock>=3.18.0",
+  "filelock>=3.18.0,<3.30",
   'frozendict>=2.3',
   'gridtools-cpp>=2.3.9,==2.*',
   'jinja2>=3.0.0',
