@@ -367,6 +367,8 @@ class Program(_CompilableGTEntryPointMixin[ffront_stages.DSLProgramDef]):
             or len(compiled_program.compiled_program_call_context.callbacks) != 1
         ):
             plans = None
+        if plans is None and call_plan.ENABLED:
+            call_plan.count_skip(self, pool)
         if plans is not None:
             plan_key = plans.key(args, kwargs, offset_provider)
             if (plan := plans.plans.get(plan_key)) is not None:

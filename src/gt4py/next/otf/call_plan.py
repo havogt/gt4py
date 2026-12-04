@@ -64,13 +64,39 @@ rejections: dict[str, str] = {}
 #: newest plan's (the parameters whose identity changes between calls)
 churn: dict[str, dict[str, int]] = {}
 
+#: program name -> reason -> number of calls that did not look up a plan
+skips: dict[str, dict[str, int]] = {}
+
+
+def count_skip(program: Any, pool: Any) -> None:
+    from gt4py.next.instrumentation import hooks, metrics  # diagnostics only
+
+    if pool is None:
+        reason = "no compiled programs pool"
+    elif not pool.compiled_programs:
+        reason = "no compiled variant yet"
+    elif (plans := pool.call_plans) is None:
+        reason = "program not supported"
+    elif plans.disabled:
+        reason = "disabled after misses or a variant without replay"
+    elif metrics.is_any_level_enabled():
+        reason = "metrics enabled"
+    elif len(hooks.program_call_context.callbacks) != 1:
+        reason = f"program_call_context callbacks {hooks.program_call_context.callbacks}"
+    else:
+        reason = "compiled_program_call_context callbacks"
+    counts = skips.setdefault(program.definition_stage.definition.__name__, {})
+    counts[reason] = counts.get(reason, 0) + 1
+
+
 if os.environ.get("GT4PY_CALL_PLANS_REPORT"):
 
     @atexit.register
     def _report() -> None:
-        if stats["hits"] or stats["misses"]:  # compile worker processes call no programs
+        if stats["hits"] or stats["misses"] or skips:  # compile worker processes call no programs
             print(
-                f"gt4py call plans: {stats}, rejected parameters: {rejections}, churn: {churn}",
+                f"gt4py call plans: {stats}, rejected parameters: {rejections}, churn: {churn}, "
+                f"skips: {skips}",
                 flush=True,
             )
 
