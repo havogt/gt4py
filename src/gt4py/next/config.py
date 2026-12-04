@@ -235,3 +235,12 @@ CALL_PLANS: bool = env_flag_to_bool("GT4PY_CALL_PLANS", default=False)
 
 #: Maximum number of call plans per program; older ones are evicted.
 CALL_PLANS_MAX: int = env_flag_to_int("GT4PY_CALL_PLANS_MAX", default=8)
+
+
+#: Replay call plans of CUDA programs as CUDA graphs, one per set of scalar argument values.
+#: Compiles the dace backend's code for the per-thread default stream, which can be captured.
+CALL_PLANS_CUDA_GRAPHS: bool = env_flag_to_bool("GT4PY_CALL_PLANS_CUDA_GRAPHS", default=False)
+
+
+#: Maximum number of CUDA graphs per call plan, i.e. of distinct scalar argument values.
+CALL_PLANS_CUDA_GRAPHS_MAX: int = env_flag_to_int("GT4PY_CALL_PLANS_CUDA_GRAPHS_MAX", default=4)
