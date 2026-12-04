@@ -7,12 +7,14 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import contextlib
+import gc
+import weakref
 
 import numpy as np
 import pytest
 
 from gt4py import next as gtx
-from gt4py.next import astype, common, config
+from gt4py.next import astype, common, config, errors
 from gt4py.next.instrumentation import hooks, metrics
 from gt4py.next.otf import call_plan
 from gt4py.next.program_processors.runners.dace import run_dace_cpu
@@ -52,6 +54,21 @@ def _scale(a: gtx.Field[[IDim], gtx.float64], n: gtx.int32) -> gtx.Field[[IDim],
 @gtx.program
 def scale(a: gtx.Field[[IDim], gtx.float64], n: gtx.int32, out: gtx.Field[[IDim], gtx.float64]):
     _scale(a, n, out=out)
+
+
+@gtx.field_operator
+def _tuple_sum(
+    t: tuple[gtx.Field[[IDim], gtx.float64], gtx.Field[[IDim], gtx.float64]],
+) -> gtx.Field[[IDim], gtx.float64]:
+    return t[0] + t[1]
+
+
+@gtx.program
+def tuple_sum(
+    t: tuple[gtx.Field[[IDim], gtx.float64], gtx.Field[[IDim], gtx.float64]],
+    out: gtx.Field[[IDim], gtx.float64],
+):
+    _tuple_sum(t, out=out)
 
 
 @gtx.field_operator
@@ -200,3 +217,47 @@ def test_disabled_after_misses(testee, stats, monkeypatch):
     call_axpy(testee, a, 2.0, zero_dim(1.0), out)
     call_axpy(testee, a, 2.0, zero_dim(1.0), out)
     assert stats["hits"] == 0
+
+
+def test_kwargs(testee, stats):
+    a, out = field(np.arange(SIZE)), field(np.zeros(SIZE))
+    for s, z in ((2.0, 1.0), (3.0, 4.0)):
+        testee(a, s=s, z=zero_dim(z), out=out, offset_provider={})
+        np.testing.assert_array_equal(out.asnumpy(), a.asnumpy() * s + z)
+    assert stats["hits"] == 1
+
+
+def test_tuple_argument(stats):
+    testee = tuple_sum.with_backend(run_dace_cpu)
+    a, b, out = field(np.arange(SIZE)), field(np.ones(SIZE)), field(np.zeros(SIZE))
+    testee((a, b), out, offset_provider={})
+    b.ndarray[:] = 5.0
+    testee((a, b), out, offset_provider={})
+    np.testing.assert_array_equal(out.asnumpy(), a.asnumpy() + 5.0)
+    assert stats["hits"] == 1
+    c = field(np.full(SIZE, 7.0))
+    testee((a, c), out, offset_provider={})
+    np.testing.assert_array_equal(out.asnumpy(), a.asnumpy() + 7.0)
+    assert stats["hits"] == 1
+
+
+@pytest.mark.skipif(not __debug__, reason="arguments are validated only in debug mode")
+def test_scalar_of_other_type_is_validated(testee, stats):
+    a, out = field(np.arange(SIZE)), field(np.zeros(SIZE))
+    call_axpy(testee, a, 2.0, zero_dim(1.0), out)
+    with pytest.raises(errors.DSLError):
+        testee(a, 3, zero_dim(1.0), out, offset_provider={})
+    assert stats["hits"] == 0
+
+
+def test_plan_holds_no_arguments(testee, stats):
+    # dace keeps the buffers of the call that constructs the argument vector
+    call_axpy(testee, field(np.arange(SIZE)), 2.0, zero_dim(1.0), field(np.zeros(SIZE)))
+    a, out = field(np.arange(SIZE)), field(np.zeros(SIZE))
+    call_axpy(testee, a, 2.0, zero_dim(1.0), out)
+    assert len(testee._compiled_programs.call_plans.plans) == 1
+    buffer = weakref.ref(a.ndarray)
+    del a
+    gc.collect()
+    assert buffer() is None
+    assert not testee._compiled_programs.call_plans.plans

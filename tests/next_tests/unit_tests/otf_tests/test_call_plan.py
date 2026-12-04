@@ -6,6 +6,9 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 
@@ -150,24 +153,50 @@ def test_offset_provider_updated_in_place(args):
     assert plans.key(tuple(args), {}, offset_provider) != key
 
 
-def test_plan_keeps_keyed_objects_alive(args):
+def test_miss_on_scalar_of_other_type(args):
     plans = make_plans()
-    offset_provider = {"Ioff": gtx.Dimension("JDim")}
-    a = args[0]
-    buffer, domain, connectivity = a.ndarray, a.domain, offset_provider["Ioff"]
+    key = add(plans, args)
+    args[1] = 2
+    assert plans.key(tuple(args), {}, {}) != key
+
+
+def test_plan_holds_no_arguments_and_is_evicted_with_them(args):
+    plans = make_plans()
+    buffer = weakref.ref(args[0].ndarray)
+    add(plans, args)
+    assert len(plans.plans) == 1
+    args[0] = field()
+    gc.collect()
+    assert buffer() is None
+    assert not plans.plans
+
+
+def test_plan_is_evicted_with_a_connectivity(args):
+    plans = make_plans()
+    offset_provider = {"Ioff": gtx.as_field([IDim], np.arange(5, dtype=gtx.IndexType))}
     add(plans, args, offset_provider=offset_provider)
-    a._set_buffer(np.ones(5))
-    (kept,) = plans.plans.values()
-    referenced = [id(o) for o in kept[1][2][0]] + [id(o) for o in kept[1][1]]
-    assert {id(buffer), id(domain), id(connectivity)} <= set(referenced)
+    assert len(plans.plans) == 1
+    del offset_provider["Ioff"]
+    gc.collect()
+    assert not plans.plans
+
+
+def test_plan_survives_a_buffer_swap_only_as_a_miss(args):
+    plans = make_plans()
+    key = add(plans, args)
+    args[0]._set_buffer(np.ones(5))
+    gc.collect()
+    assert not plans.plans
+    assert plans.key(tuple(args), {}, {}) != key
 
 
 def test_lru_eviction(args, monkeypatch):
     monkeypatch.setattr(config, "CALL_PLANS_MAX", 2)
     plans = make_plans()
-    keys = []
+    keys, alive = [], []
     for _ in range(3):
         args[0] = field()
+        alive.append(args[0])
         keys.append(add(plans, args))
     assert list(plans.plans) == keys[1:]
 
@@ -182,6 +211,29 @@ def test_disabled_after_misses(args, monkeypatch):
     args[0] = field()
     add(plans, args)
     assert plans.disabled
+    assert not plans.plans
+
+
+def test_disable_drops_plans(args):
+    plans = make_plans()
+    add(plans, args)
+    plans.disable()
+    assert plans.disabled
+    assert not plans.plans
+
+
+def test_tuple_keyed_by_its_fields():
+    types = {"t": ts.TupleType(types=[PARAM_TYPES["a"], PARAM_TYPES["a"]])}
+    plans = call_plan.make_program_call_plans(list(types), types, {})
+    t = (field(), field())
+    key = plans.key((t,), {}, {})
+    plans.add(key, FakeProgram(), (t,), {}, {})
+    assert key in plans.plans
+    assert plans.key(((new_wrapper(t[0]), t[1]),), {}, {}) == key
+    assert plans.key(((t[0], field()),), {}, {}) != key
+    t[1]._set_buffer(np.ones(5))
+    gc.collect()
+    assert not plans.plans
 
 
 def test_scalar_for_field_parameter_is_rejected(args):
@@ -196,8 +248,6 @@ def test_unsupported_descriptor():
         pass
 
     assert (
-        call_plan.make_program_call_plans(
-            list(PARAM_TYPES), PARAM_TYPES, {OtherDescriptor: ("a",)}
-        )
+        call_plan.make_program_call_plans(list(PARAM_TYPES), PARAM_TYPES, {OtherDescriptor: ("a",)})
         is None
     )

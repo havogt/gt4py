@@ -122,13 +122,12 @@ class DaCeDecoratedProgram:
         ]
         init_argv = fun.csdfg_init_argv
         fast_call = fun.sdfg_program.fast_call
-        do_gpu_check = config.DEBUG
 
         def replay(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
             for i, ctype, is_kw, src, zero_dim in conversions:
                 value = kwargs[src] if is_kw else args[src]  # type: ignore[index]  # `src` is a str iff `is_kw`
                 argv[i] = ctype(value.as_scalar() if zero_dim else value)
-            fast_call(argv, init_argv, do_gpu_check=do_gpu_check)
+            fast_call(argv, init_argv, do_gpu_check=config.DEBUG)
 
         return replay
 

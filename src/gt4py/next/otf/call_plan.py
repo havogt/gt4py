@@ -8,9 +8,10 @@
 
 """Replay of repeated program calls with the same field arguments.
 
-A call plan maps one call signature (identity of every non-scalar argument, values of static
-scalar arguments) to a ready argument vector of the compiled program. On a hit the program is
-called through that vector directly; only the non-static scalars are re-converted.
+A call plan maps one call signature (buffer and domain of every n-d field, values of static
+scalar arguments, entries of the offset provider) to a ready argument vector of the compiled
+program. On a hit the program is called through that vector directly; only the non-static scalars
+and 0-d fields are re-converted.
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ from __future__ import annotations
 import functools
 import inspect
 import operator
-from collections.abc import Callable, Hashable, Sequence
+import weakref
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import Any, Protocol
 
 import numpy as np
@@ -82,19 +84,19 @@ class ProgramCallPlans:
         self._param_names = tuple(param_names)
         self._param_types = param_types
         self._static = static_names
-        # value: (replay, objects whose ids are in the key); keeping them alive keeps the ids from
-        # being reused. A field's buffer is kept on its own: the field can swap it (`_set_buffer`).
-        self.plans: dict[Hashable, tuple[Callable, Any]] = {}
+        # value: (replay, references to the objects whose ids are in the key). The references are
+        # weak where possible and evict the plan when an object dies, before its id can be reused.
+        self.plans: dict[Hashable, tuple[Callable, list]] = {}
         #: misses since the last hit; a program whose arguments never repeat stops building plans
         self.misses = 0
         self.disabled = False
-        self._getters: dict[tuple[int, tuple[str, ...]], tuple[Callable, Callable, Callable]] = {}
+        self._getters: dict[tuple[int, tuple[str, ...]], tuple[Callable, ...]] = {}
 
     def key(self, args: tuple[Any, ...], kwargs: dict[str, Any], offset_provider: Any) -> Hashable:
         names = tuple(kwargs)
         if (getters := self._getters.get((len(args), names))) is None:
             getters = self._getters[(len(args), names)] = self._make_getters(len(args), names)
-        by_identity, by_buffer, by_value = getters
+        fields, tuples, static, patched = getters
         values = (*args, *kwargs.values())
         return (
             len(args),
@@ -103,39 +105,41 @@ class ProgramCallPlans:
             # replay the connectivities of the call that built the plan
             tuple(offset_provider),
             *map(id, offset_provider.values()),
-            *map(id, by_identity(values)),
             # A field object is often rebuilt per call around the same buffer and domain (a
             # wrapper or view), which describe the argument vector entries just as well.
-            *[(f.__class__, *map(id, _buffer_and_domain(f))) for f in by_buffer(values)],
-            *by_value(values),
+            *map(_field_key, fields(values)),
+            *[tuple(map(_field_key, _leaves(t))) for t in tuples(values)],
+            *static(values),
+            # a value of another type is a miss, so that the call path validates it
+            *map(type, patched(values)),
         )
 
-    def _make_getters(
-        self, n_args: int, kwarg_names: tuple[str, ...]
-    ) -> tuple[Callable, Callable, Callable]:
-        """Select the key items of one call signature: static scalars by value, non-static scalars
-        and 0-d fields not at all (they are re-converted on replay), fields by buffer and domain,
-        everything else by identity."""
-        by_identity, by_buffer, by_value = [], [], []
+    def _make_getters(self, n_args: int, kwarg_names: tuple[str, ...]) -> tuple[Callable, ...]:
+        """Select the key items of one call signature: n-d fields and the fields in tuples by
+        buffer and domain, static scalars by value, and non-static scalars and 0-d fields, which
+        are re-converted on replay, by type."""
+        fields: list[int] = []
+        tuples: list[int] = []
+        static: list[int] = []
+        patched: list[int] = []
         names = (*self._param_names[:n_args], *kwarg_names)
         for i, name in enumerate(names):
             type_ = self._param_types.get(name)
             if name in self._static:
-                by_value.append(i)
+                static.append(i)
             elif isinstance(type_, ts.FieldType):
-                if type_.dims:
-                    by_buffer.append(i)
-            elif not isinstance(type_, ts.ScalarType):
-                by_identity.append(i)
-        return _items_getter(by_identity), _items_getter(by_buffer), _items_getter(by_value)
+                (fields if type_.dims else patched).append(i)
+            elif isinstance(type_, ts.TupleType):
+                tuples.append(i)
+            elif isinstance(type_, ts.ScalarType):
+                patched.append(i)
+        return tuple(map(_items_getter, (fields, tuples, static, patched)))
 
     def _patch(self, is_kw: bool, src: int | str, name: str, value: Any) -> Patch | bool | None:
         """Return the patch for one argument, None if it needs none, False if plans can't handle it."""
         type_ = self._param_types.get(name)
         if type_ is None:
             return False
-        # enum members and other scalar subclasses are keyed by identity, which is fine for
-        # singletons and only costs a miss otherwise
         if value.__class__ in SCALAR_TYPES or isinstance(value, (int, float, np.generic)):
             if not isinstance(type_, ts.ScalarType):
                 return False
@@ -159,7 +163,7 @@ class ProgramCallPlans:
     ) -> None:
         self.misses += 1
         if self.misses > 4 * config.CALL_PLANS_MAX:
-            self.disabled = True
+            self.disable()
             return
         if len(args) > len(self._param_names):
             return
@@ -178,22 +182,55 @@ class ProgramCallPlans:
         if replay is None:
             return
         if len(self.plans) >= config.CALL_PLANS_MAX:
-            del self.plans[next(iter(self.plans))]
-        values = (*args, *kwargs.values())
-        by_buffer = self._getters[(len(args), tuple(kwargs))][1]
-        self.plans[key] = (
-            replay,
-            (
-                values,
-                tuple(offset_provider.values()),
-                [_buffer_and_domain(f) for f in by_buffer(values)],
-            ),
-        )
+            self.plans.pop(next(iter(self.plans)), None)
+        self.plans[key] = (replay, self._references(key, args, kwargs, offset_provider))
         stats["plans"] += 1
+
+    def _references(
+        self, key: Hashable, args: tuple[Any, ...], kwargs: dict[str, Any], offset_provider: Any
+    ) -> list:
+        fields, tuples, *_ = self._getters[(len(args), tuple(kwargs))]
+        values = (*args, *kwargs.values())
+        objects = {id(c): c for c in offset_provider.values()}
+        for field in (*fields(values), *(f for t in tuples(values) for f in _leaves(t))):
+            for obj in _buffer_and_domain(field):
+                objects[id(obj)] = obj
+        plans = self.plans
+
+        def evict(_: weakref.ref) -> None:
+            plans.pop(key, None)
+
+        references: list = []
+        for obj in objects.values():
+            try:
+                references.append(weakref.ref(obj, evict))
+            except TypeError:
+                references.append(obj)
+        return references
+
+    def disable(self) -> None:
+        self.disabled = True
+        self.plans.clear()
 
 
 def _buffer_and_domain(field: Any) -> tuple[Any, Any]:
     return getattr(field, "_ndarray", field), getattr(field, "_domain", None)
+
+
+def _field_key(field: Any) -> tuple[type, int, int]:
+    return (
+        field.__class__,
+        id(getattr(field, "_ndarray", field)),
+        id(getattr(field, "_domain", None)),
+    )
+
+
+def _leaves(value: Any) -> Iterator[Any]:
+    if isinstance(value, tuple):
+        for v in value:
+            yield from _leaves(v)
+    else:
+        yield value
 
 
 def _items_getter(indices: Sequence[int]) -> Callable[[tuple[Any, ...]], tuple[Any, ...]]:

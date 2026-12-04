@@ -419,7 +419,7 @@ class Program(_CompilableGTEntryPointMixin[ffront_stages.DSLProgramDef]):
                             offset_provider,
                         )
                     else:
-                        plans.disabled = True
+                        plans.disable()
             elif isinstance(self.backend, next_backend.EmbeddedBackend):
                 with embedded_program_call_context(self, args, offset_provider, kwargs):
                     self._embedded_runner(*args, offset_provider=offset_provider, **kwargs)
