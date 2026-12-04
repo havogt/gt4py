@@ -225,12 +225,9 @@ def _buffer_and_domain(field: Any) -> tuple[Any, Any]:
     return getattr(field, "_ndarray", field), getattr(field, "_domain", None)
 
 
-def _field_key(field: Any) -> tuple[type, int, int]:
-    return (
-        field.__class__,
-        id(getattr(field, "_ndarray", field)),
-        id(getattr(field, "_domain", None)),
-    )
+def _field_key(field: Any) -> tuple[int, int]:
+    # not keyed by class: field classes are Protocols, whose metaclass hashes in Python
+    return id(getattr(field, "_ndarray", field)), id(getattr(field, "_domain", None))
 
 
 def _tuple_key(value: tuple) -> tuple:
