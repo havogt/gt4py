@@ -15,6 +15,7 @@ called through that vector directly; only the non-static scalars are re-converte
 
 from __future__ import annotations
 
+import atexit
 import functools
 import inspect
 import operator
@@ -59,6 +60,13 @@ Patch = tuple[bool, int | str, str, str]
 
 stats = {"hits": 0, "misses": 0, "plans": 0, "rejected": 0}
 rejections: dict[str, str] = {}
+
+if os.environ.get("GT4PY_CALL_PLANS_REPORT"):
+
+    @atexit.register
+    def _report() -> None:
+        if stats["hits"] or stats["misses"]:  # compile worker processes call no programs
+            print(f"gt4py call plans: {stats}, rejected parameters: {rejections}", flush=True)
 
 
 class ReplayableProgram(Protocol):
