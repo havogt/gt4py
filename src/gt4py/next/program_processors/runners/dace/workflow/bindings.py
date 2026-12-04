@@ -165,8 +165,9 @@ def _parse_gt_param(
                 ):
                     if gtx_dace_utils.is_compile_time_size(array_size):
                         # The array shape in this dimension is set at compile-time.
+                        # the domain, not the buffer: a blocked buffer has another shape
                         code.append(
-                            f"assert {_cb_sdfg_argtypes}[{sdfg_arg_index}].shape[{i}] == {arg}.__gt_buffer_info__.shape[{i}], ('shape {i} of {param_name}', {_cb_sdfg_argtypes}[{sdfg_arg_index}].shape[{i}], {arg}.__gt_buffer_info__.shape)"
+                            f"assert {_cb_sdfg_argtypes}[{sdfg_arg_index}].shape[{i}] == len({arg}.domain.ranges[{i}]), ('shape {i} of {param_name}', {_cb_sdfg_argtypes}[{sdfg_arg_index}].shape[{i}], {arg}.domain)"
                         )
                     else:
                         # The array shape is defined as a sequence of expressions

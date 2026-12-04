@@ -52,7 +52,8 @@ def test_static_domains_fold_range_symbols(static_domains):
     )
     rng = np.random.default_rng(0)
     # two calls whose domains differ only in the origin and the K size must not share a binary
-    for origin, n_lev in [((0, 0), 4), ((1, 0), 4), ((1, 0), 5)]:
+    # each domain twice: the first call of a variant constructs its arguments, later ones update them
+    for origin, n_lev in [((0, 0), 4), ((0, 0), 4), ((1, 0), 4), ((1, 0), 5), ((1, 0), 4)]:
         domain = {IDim: range(origin[0], origin[0] + 8), KDim: range(origin[1], origin[1] + n_lev)}
         data = [rng.random((8, n_lev)) for _ in range(3)]
         a, t0, t1 = (gtx.as_field(domain, d) for d in data)
@@ -68,3 +69,26 @@ def test_static_domains_fold_range_symbols(static_domains):
     for c in compiled:
         range_args = _RANGE_SYMBOLS & set(c._fun.sdfg_program.sdfg.arglist())
         assert bool(range_args) != static_domains, range_args
+
+
+def test_static_domains_blocked_fields():
+    n, n_lev, block_size = 20, 4, 8
+    program = combine.with_backend(
+        make_dace_backend(gpu=False, unstructured_horizontal_has_unit_stride=True)
+    ).with_compilation_options(static_domains=True, blocked_fields=True, enable_jit=True)
+    rng = np.random.default_rng(0)
+
+    def blocked(a):
+        buf = np.zeros((block_size, n_lev, -(-n // block_size)), order="F")
+        h = np.arange(n)
+        buf[h % block_size, :, h // block_size] = a
+        return gtx.as_blocked_field({IDim: n, KDim: n_lev}, buf)
+
+    for _ in range(2):
+        data = [rng.random((n, n_lev)) for _ in range(3)]
+        a, t0, t1 = (blocked(d) for d in data)
+        out = blocked(np.zeros((n, n_lev)))
+        program(a, (t0, t1), out, 1, offset_provider={})
+        ref = np.zeros((n, n_lev))
+        ref[2:7, 1:4] = (data[0] + data[1] - data[2])[2:7, 1:4]
+        np.testing.assert_allclose(out.asnumpy(), ref)
