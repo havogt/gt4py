@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import itertools
 import operator
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
@@ -90,24 +91,31 @@ class ProgramCallPlans:
         #: misses since the last hit; a program whose arguments never repeat stops building plans
         self.misses = 0
         self.disabled = False
-        self._getters: dict[tuple[int, tuple[str, ...]], tuple[Callable, ...]] = {}
+        self._getters: dict[tuple[int, tuple[str, ...]], tuple[Any, ...]] = {}
 
     def key(self, args: tuple[Any, ...], kwargs: dict[str, Any], offset_provider: Any) -> Hashable:
         names = tuple(kwargs)
         if (getters := self._getters.get((len(args), names))) is None:
-            getters = self._getters[(len(args), names)] = self._make_getters(len(args), names)
-        fields, tuples, static, patched = getters
+            getters = self._getters[(len(args), names)] = (
+                len(self._getters),
+                *self._make_getters(len(args), names),
+            )
+        signature, fields, tuples, static, patched = getters
         values = (*args, *kwargs.values())
+        try:
+            field_ids = [*map(id, itertools.chain.from_iterable(map(_ATTRS, fields(values))))]
+        except AttributeError:
+            field_ids = [i for f in fields(values) for i in _field_key(f)]
         return (
-            len(args),
-            names,
+            signature,
             # by entry, not by the mapping's identity: a mapping updated in place would otherwise
-            # replay the connectivities of the call that built the plan
-            tuple(offset_provider),
+            # replay the connectivities of the call that built the plan; the names are strings,
+            # so they also delimit the ids that follow
+            *offset_provider,
             *map(id, offset_provider.values()),
             # A field object is often rebuilt per call around the same buffer and domain (a
             # wrapper or view), which describe the argument vector entries just as well.
-            *map(_field_key, fields(values)),
+            *field_ids,
             *map(_tuple_key, tuples(values)),
             *static(values),
             # a value of another type is a miss, so that the call path validates it; a Python int
@@ -197,7 +205,7 @@ class ProgramCallPlans:
     def _references(
         self, key: Hashable, args: tuple[Any, ...], kwargs: dict[str, Any], offset_provider: Any
     ) -> list:
-        fields, tuples, *_ = self._getters[(len(args), tuple(kwargs))]
+        _, fields, tuples, *_ = self._getters[(len(args), tuple(kwargs))]
         values = (*args, *kwargs.values())
         objects = {id(c): c for c in offset_provider.values()}
         for field in (*fields(values), *(f for t in tuples(values) for f in _leaves(t))):
@@ -223,6 +231,9 @@ class ProgramCallPlans:
 
 def _buffer_and_domain(field: Any) -> tuple[Any, Any]:
     return getattr(field, "_ndarray", field), getattr(field, "_domain", None)
+
+
+_ATTRS = operator.attrgetter("_ndarray", "_domain")
 
 
 def _field_key(field: Any) -> tuple[int, int]:
