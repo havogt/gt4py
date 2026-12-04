@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import operator
 import os
 from collections.abc import Callable, Hashable, Sequence
 from typing import Any, Protocol
@@ -27,9 +28,9 @@ from gt4py.next.otf import arguments
 from gt4py.next.type_system import type_specifications as ts
 
 
-ENABLED: bool = os.environ.get("GT4PY_CALL_PLANS", "1") not in ("0", "false", "False")
+ENABLED: bool = os.environ.get("GT4PY_CALL_PLANS", "0") not in ("0", "false", "False")
 #: Lower-bound experiment only: replay the first call's argument vector whatever is passed.
-FREEZE: bool = os.environ.get("GT4PY_CALL_PLANS", "1") == "freeze"
+FREEZE: bool = os.environ.get("GT4PY_CALL_PLANS", "0") == "freeze"
 
 MAX_PLANS_PER_PROGRAM = int(os.environ.get("GT4PY_CALL_PLANS_MAX", "8"))
 
@@ -69,7 +70,15 @@ class ReplayableProgram(Protocol):
 class ProgramCallPlans:
     """Call plans of one program, keyed by `key()`."""
 
-    __slots__ = ("_param_names", "_param_types", "_static", "disabled", "misses", "plans")
+    __slots__ = (
+        "_getters",
+        "_param_names",
+        "_param_types",
+        "_static",
+        "disabled",
+        "misses",
+        "plans",
+    )
 
     def __init__(
         self,
@@ -86,24 +95,34 @@ class ProgramCallPlans:
         #: misses since the last hit; a program whose arguments never repeat stops building plans
         self.misses = 0
         self.disabled = False
+        self._getters: dict[tuple[int, tuple[str, ...]], tuple[Callable, Callable]] = {}
 
     def key(self, args: tuple[Any, ...], kwargs: dict[str, Any], offset_provider: Any) -> Hashable:
         if FREEZE:
             return None
-        static = self._static
-        names = self._param_names
+        names = tuple(kwargs)
+        if (getters := self._getters.get((len(args), names))) is None:
+            getters = self._getters[(len(args), names)] = self._make_getters(len(args), names)
+        by_identity, by_value = getters
+        values = (*args, *kwargs.values())
         return (
             id(offset_provider),
-            tuple(kwargs),
-            *[
-                (a if names[i] in static else None) if a.__class__ in SCALAR_TYPES else id(a)
-                for i, a in enumerate(args)
-            ],
-            *[
-                (v if k in static else None) if v.__class__ in SCALAR_TYPES else id(v)
-                for k, v in kwargs.items()
-            ],
+            len(args),
+            names,
+            *map(id, by_identity(values)),
+            *by_value(values),
         )
+
+    def _make_getters(self, n_args: int, kwarg_names: tuple[str, ...]) -> tuple[Callable, Callable]:
+        """Select the key items of one call signature: static scalars by value, non-static scalars
+        not at all (they are re-converted on replay), everything else by identity."""
+        by_identity, by_value = [], []
+        for i, name in enumerate((*self._param_names[:n_args], *kwarg_names)):
+            if name in self._static:
+                by_value.append(i)
+            elif not isinstance(self._param_types.get(name), ts.ScalarType):
+                by_identity.append(i)
+        return _items_getter(by_identity), _items_getter(by_value)
 
     def _patch(self, is_kw: bool, src: int | str, name: str, value: Any) -> Patch | bool | None:
         """Return the patch for one argument, None if it needs none, False if plans can't handle it."""
@@ -166,6 +185,15 @@ class ProgramCallPlans:
             del self.plans[next(iter(self.plans))]
         self.plans[key] = (replay, args, kwargs, offset_provider)
         stats["plans"] += 1
+
+
+def _items_getter(indices: Sequence[int]) -> Callable[[tuple[Any, ...]], tuple[Any, ...]]:
+    if not indices:
+        return lambda values: ()
+    if len(indices) == 1:
+        index = indices[0]
+        return lambda values: (values[index],)
+    return operator.itemgetter(*indices)
 
 
 _fixed_buffer: dict[type, bool] = {}
