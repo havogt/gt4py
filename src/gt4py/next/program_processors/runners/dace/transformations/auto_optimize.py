@@ -9,6 +9,7 @@
 """Fast access to the auto optimization on DaCe."""
 
 import enum
+import os
 import typing
 import warnings
 from typing import Any, Callable, Optional, Sequence, TypeAlias, Union
@@ -884,13 +885,14 @@ def _gt_auto_process_dataflow_inside_maps(
     #   if the dataflow that should be relocated into an `if` block contains again
     #   `if` blocks that can be relocated. It would be more efficient to process
     #   them in the right order from the beginning.
-    sdfg.apply_transformations_repeated(
-        gtx_transformations.MoveDataflowIntoIfBody(
-            ignore_upstream_blocks=False,
-        ),
-        validate=False,
-        validate_all=validate_all,
-    )
+    if not os.environ.get("GT4PY_DACE_NO_IF_BODY_MOVE"):
+        sdfg.apply_transformations_repeated(
+            gtx_transformations.MoveDataflowIntoIfBody(
+                ignore_upstream_blocks=False,
+            ),
+            validate=False,
+            validate_all=validate_all,
+        )
 
     # TODO(phimuell): figuring out if this is needed?
     gtx_transformations.gt_simplify(
