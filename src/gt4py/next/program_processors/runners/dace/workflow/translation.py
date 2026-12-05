@@ -456,6 +456,9 @@ class DaCeTranslator(
     fuse_block_loops: bool = dataclasses.field(
         default_factory=lambda: os.environ.get("GT4PY_DACE_BLOCK_LOOP_FUSION", "0") == "1"
     )
+    interchange_block_scans: bool = dataclasses.field(
+        default_factory=lambda: os.environ.get("GT4PY_DACE_BLOCK_SCAN_INTERCHANGE", "0") == "1"
+    )
 
     def __post_init__(self) -> None:
         if self.auto_optimize_args and (
@@ -564,6 +567,9 @@ class DaCeTranslator(
                     cut_shared="_shared" in fission,
                     cut_split=fission.endswith("_all"),
                 )
+                sdfg.validate()
+            if blocked_fields and self.interchange_block_scans:
+                gtx_transformations.gt_interchange_block_scans(sdfg)
                 sdfg.validate()
 
         if self.async_sdfg_call:

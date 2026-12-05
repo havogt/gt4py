@@ -21,6 +21,7 @@ from .auto_optimize import (
     gt_auto_optimize,
 )
 from .block_row_fission import gt_split_block_rows_by_output
+from .block_scan_interchange import gt_interchange_block_scans
 from .blocked_layout import gt_apply_blocked_layout
 from .concat_where_mapper import (
     gt_apply_concat_where_replacement_on_sdfg,
@@ -143,6 +144,7 @@ __all__ = [
     "gt_gpu_transformation",
     "gt_horizontal_map_split_fusion",
     "gt_inline_nested_sdfg",
+    "gt_interchange_block_scans",
     "gt_map_strides_to_dst_nested_sdfg",
     "gt_map_strides_to_src_nested_sdfg",
     "gt_multi_state_global_self_copy_elimination",
