@@ -107,7 +107,10 @@ def test_split_block_rows_cuts_shared_scalar():
 
     a = np.random.rand(64, 5)
     b, c, d = np.zeros_like(a), np.zeros_like(a), np.zeros_like(a)
-    sdfg(a=a, b=b, c=c, d=d)
+    # as in gt4py's dace configuration, which emits access node copies as such
+    with dace.config.temporary_config():
+        dace.Config.set("compiler.cpu.explicit_copy", value=False)
+        sdfg(a=a, b=b, c=c, d=d)
     assert np.array_equal(b, 2.0 * a)
     assert np.array_equal(c, 3.0 * a)
     assert np.array_equal(d, np.full_like(a, 7.0))
