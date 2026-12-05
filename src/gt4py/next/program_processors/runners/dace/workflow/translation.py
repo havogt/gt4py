@@ -561,7 +561,8 @@ class DaCeTranslator(
                 gtx_transformations.gt_split_block_rows_by_output(
                     sdfg,
                     per_level=fission.startswith("level"),
-                    cut_shared=fission.endswith("_shared"),
+                    cut_shared="_shared" in fission,
+                    cut_split=fission.endswith("_all"),
                 )
                 sdfg.validate()
 
