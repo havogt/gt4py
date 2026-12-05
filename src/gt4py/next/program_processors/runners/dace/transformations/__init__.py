@@ -20,6 +20,7 @@ from .auto_optimize import (
     TransientMemoryMode,
     gt_auto_optimize,
 )
+from .block_row_fission import gt_split_block_rows_by_output
 from .blocked_layout import gt_apply_blocked_layout
 from .concat_where_mapper import (
     gt_apply_concat_where_replacement_on_sdfg,
@@ -156,6 +157,7 @@ __all__ = [
     "gt_simplify",
     "gt_single_element_copies_to_tasklets",
     "gt_split_access_nodes",
+    "gt_split_block_rows_by_output",
     "gt_substitute_compiletime_symbols",
     "gt_vertical_map_split_fusion",
     "inline_dataflow_into_map",

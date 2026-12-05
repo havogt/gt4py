@@ -557,6 +557,11 @@ class DaCeTranslator(
 
         if not on_gpu:
             gtx_transformations.gt_single_element_copies_to_tasklets(sdfg)
+            if blocked_fields and (fission := os.environ.get("GT4PY_DACE_BLOCK_ROW_FISSION")):
+                gtx_transformations.gt_split_block_rows_by_output(
+                    sdfg, per_level=fission == "level"
+                )
+                sdfg.validate()
 
         if os.environ.get("GT4PY_DACE_MAP_TIMERS", "0") == "1":
             # measurement aid, not for merging: time every top-level map; the reports land in
