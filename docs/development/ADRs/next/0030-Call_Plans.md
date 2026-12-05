@@ -67,8 +67,8 @@ With `GT4PY_CALL_PLANS_CUDA_GRAPHS=1`, the replay of a CUDA program is a CUDA gr
   per-thread default stream synchronizes with the legacy one, so ordering with other work on the
   legacy stream (cupy, halo exchanges) is kept.
 - A plan captures its call on `cudaStreamPerThread` the first time it sees a tuple of patched
-  scalar values, then launches the graph. It keeps at most `CALL_PLANS_CUDA_GRAPHS_MAX` (default
-  4) such graphs and replays further value tuples by plain calls. A call that can't be captured,
+  scalar values, then launches the graph. It keeps at most `CALL_PLANS_CUDA_GRAPHS_MAX` such graphs,
+  4 by default, and replays further value tuples by plain calls. A call that can't be captured,
   e.g. one that synchronizes with the host, makes the plan replay by plain calls.
 - `GraphCapture` records the calls of a `with` block as one graph that the caller launches, so an
   application can replay a sequence of programs, e.g. everything between two halo exchanges, with
