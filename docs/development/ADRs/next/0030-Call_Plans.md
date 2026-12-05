@@ -56,10 +56,31 @@ vector of the call that created the plan.
   arguments get no plans.
 - **Opt-in.** `GT4PY_CALL_PLANS=1` (`config.CALL_PLANS`), `GT4PY_CALL_PLANS_MAX` (default 8).
 
+### CUDA graphs
+
+With `GT4PY_CALL_PLANS_CUDA_GRAPHS=1`, the replay of a CUDA program is a CUDA graph.
+
+- dace launches every kernel, async allocation and copy on `nullptr`, the legacy default stream,
+  which can't be captured. The flag therefore compiles the generated code for the per-thread
+  default stream: `--default-stream per-thread` for nvcc and `CUDA_API_PER_THREAD_DEFAULT_STREAM`
+  for the host code. The build folder changes with it, through the dace-config fingerprint. The
+  per-thread default stream synchronizes with the legacy one, so ordering with other work on the
+  legacy stream (cupy, halo exchanges) is kept.
+- A plan captures its call on `cudaStreamPerThread` the first time it sees a tuple of patched
+  scalar values, then launches the graph. It keeps at most `CALL_PLANS_CUDA_GRAPHS_MAX` (default
+  4) such graphs and replays further value tuples by plain calls. A call that can't be captured,
+  e.g. one that synchronizes with the host, makes the plan replay by plain calls.
+- `GraphCapture` records the calls of a `with` block as one graph that the caller launches, so an
+  application can replay a sequence of programs, e.g. everything between two halo exchanges, with
+  one launch. The caller keys these graphs; the plans only make the recorded calls cheap and
+  capture-safe.
+- Graph allocations stay reserved while the graph exists. In ICON that is about 0.1 GB per GPU.
+
 ## Consequences
 
 - A repeated call costs the key (a few microseconds), one dict lookup, the scalar conversions and
-  the compiled call. In ICON, `solve_nh_run` gets 18 % faster and `diffusion_run` 19 %.
+  the compiled call. In ICON, `solve_nh_run` gets 18 % faster and `diffusion_run` 19 %. With CUDA
+  graphs, a further 8 % and 15 %.
 - A field whose buffer is swapped in place (`_set_buffer`, used for immutable array libraries) drops
   its plans, through the weak reference to the old buffer.
 - The key relies on `id()`. Any process-wide slowdown of `id()` shows up directly; `filelock`
