@@ -39,7 +39,8 @@ def gt_split_block_rows_by_output(
         cut_shared: Also split dataflow that several outputs share, where it hands scalars to
             the dataflow of single outputs: those scalars become arrays over the iterations of
             the map (a block row with `per_level`, else the whole block), written by one map and
-            read by the maps of the outputs. Maps of non-constant size are not cut.
+            read by the maps of the outputs. Maps of non-constant size are not cut, and neither
+            are maps that split along independent components anyway.
 
     Returns:
         The number of maps that were added.
@@ -54,14 +55,15 @@ def gt_split_block_rows_by_output(
                 for map_entry in inner:
                     if _has_dynamic_inputs(map_entry):
                         continue
-                    plan = _plan_cut(nsdfg, state, map_entry) if cut_shared else {}
+                    split = len(_components(state, _body(state, map_entry))) > 1
+                    plan = _plan_cut(nsdfg, state, map_entry) if cut_shared and not split else {}
                     if plan and per_level and len(map_entry.map.params) > 1:
                         sizes = map_entry.map.range.size()[1:]
                     else:
                         sizes = map_entry.map.range.size()
                     if any(dace.symbolic.issymbolic(n) for n in sizes):
                         plan = {}
-                    if not plan and len(_components(state, _body(state, map_entry))) < 2:
+                    if not plan and not split:
                         continue
                     if per_level and len(map_entry.map.params) > 1:
                         map_entry = _expand_vertical(nsdfg, state, map_entry)
