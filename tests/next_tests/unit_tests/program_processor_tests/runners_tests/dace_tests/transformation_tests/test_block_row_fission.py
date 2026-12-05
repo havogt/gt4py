@@ -95,15 +95,23 @@ def test_split_block_rows_keeps_shared_dataflow():
     assert len(_inner_maps(sdfg)) == 2
 
 
-def test_split_block_rows_cuts_shared_scalar():
+@pytest.mark.parametrize("per_level", [False, True])
+def test_split_block_rows_cuts_shared_scalar(per_level: bool):
     sdfg = _make_sdfg(shared=True)
     assert (
-        gtx_transformations.gt_split_block_rows_by_output(sdfg, per_level=True, cut_shared=True)
+        gtx_transformations.gt_split_block_rows_by_output(
+            sdfg, per_level=per_level, cut_shared=True
+        )
         == 3
     )
     sdfg.validate()
-    assert sorted(tuple(m.params) for m in _inner_maps(sdfg)) == [("i",)] * 4 + [("k",)]
-    assert sdfg.arrays["tmp_row"].shape == (32,)
+    params = sorted(tuple(m.params) for m in _inner_maps(sdfg))
+    if per_level:
+        assert params == [("i",)] * 4 + [("k",)]
+        assert sdfg.arrays["tmp_row"].shape == (32,)
+    else:
+        assert params == [("k", "i")] * 4
+        assert sdfg.arrays["tmp_row"].shape == (5, 32)
 
     a = np.random.rand(64, 5)
     b, c, d = np.zeros_like(a), np.zeros_like(a), np.zeros_like(a)
