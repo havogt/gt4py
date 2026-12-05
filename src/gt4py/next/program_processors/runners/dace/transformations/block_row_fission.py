@@ -183,7 +183,8 @@ def _split(
 
 _Cut = tuple[
     str,
-    dace_nodes.AccessNode,
+    str,
+    dace_nodes.Tasklet,
     dace_subsets.Range,
     list[tuple[dace_nodes.Node, str | None, dace.Memlet]],
 ]
@@ -248,9 +249,9 @@ def _cut(
 ) -> list[_Cut]:
     """Copy each planned scalar into an array over the map, detach its edges to single outputs.
 
-    Returns, for each scalar, its name, the access node of its array, the element of the array
-    that an iteration of the map writes, and the detached edges. The nodes that are added are
-    appended to `body`.
+    Returns, for each scalar, its name, the name of its array, the tasklet that copies it, the
+    element of the array that an iteration of the map writes, and the detached edges. The nodes
+    that are added are appended to `body`.
     """
     if not plan:
         return []
@@ -266,16 +267,12 @@ def _cut(
             find_new_name=True,
         )
         tasklet = state.add_tasklet(f"copy_{name}", {"__inp"}, {"__out"}, "__out = __inp")
-        row = state.add_access(name)
         state.add_edge(node, None, tasklet, "__inp", dace.Memlet(data=node.data, subset="0"))
-        state.add_edge(
-            tasklet, "__out", row, None, dace.Memlet(data=name, subset=copy.deepcopy(cell))
-        )
-        body += [tasklet, row]
+        body.append(tasklet)
         consumers = [(e.dst, e.dst_conn, e.data) for e in edges]
         for e in edges:
             state.remove_edge(e)
-        cuts.append((node.data, row, cell, consumers))
+        cuts.append((node.data, name, tasklet, cell, consumers))
     return cuts
 
 
@@ -291,16 +288,21 @@ def _reconnect(
     Every reader gets the element of its iteration copied back into a scalar of its own: a
     nested SDFG cannot read a scalar connector from an array.
     """
-    for scalar, row, cell, consumers in cuts:
-        name = row.data
+    for scalar, name, tasklet, cell, consumers in cuts:
         whole = f"{name}[0:{template.range.size()[0]}]"
-        writer = placed[row][1]
+        writer = placed[tasklet][1]
         readers = [placed[dst][0] for dst, _, _ in consumers]
         writer.add_in_connector(f"IN_{name}")
         writer.add_out_connector(f"OUT_{name}")
         outer = state.add_access(name)
+        # straight from the tasklet: an access node of the array inside the map would be copied
+        # to the start of the array outside
         state.add_edge(
-            row, None, writer, f"IN_{name}", dace.Memlet(data=name, subset=copy.deepcopy(cell))
+            tasklet,
+            "__out",
+            writer,
+            f"IN_{name}",
+            dace.Memlet(data=name, subset=copy.deepcopy(cell)),
         )
         state.add_edge(writer, f"OUT_{name}", outer, None, dace.Memlet(whole))
         for (dst, dst_conn, memlet), reader in zip(consumers, readers):
