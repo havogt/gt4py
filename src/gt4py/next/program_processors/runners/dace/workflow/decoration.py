@@ -20,7 +20,7 @@ from gt4py._core import definitions as core_defs
 from gt4py.next import common as gtx_common, config, utils as gtx_utils
 from gt4py.next.instrumentation import metrics
 from gt4py.next.otf import call_plan
-from gt4py.next.program_processors.runners.dace import sdfg_callable
+from gt4py.next.program_processors.runners.dace import cuda_graphs, sdfg_callable
 from gt4py.next.program_processors.runners.dace.workflow import common as gtx_wfdcommon
 
 
@@ -186,6 +186,9 @@ def _graph_replay(
         for i, ctype, is_kw, src, zero_dim in conversions:
             value = kwargs[src] if is_kw else args[src]
             argv[i] = ctype(value.as_scalar() if zero_dim else value)
+        if cuda_graphs.capturing():  # recorded into the enclosing graph
+            fast_call(argv, init_argv, do_gpu_check=False)
+            return
         values = tuple(argv[c[0]].value for c in conversions)
         if (graph := graphs.get(values)) is None:
             if capturable and len(graphs) < config.CALL_PLANS_CUDA_GRAPHS_MAX:
