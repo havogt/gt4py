@@ -99,6 +99,9 @@ def _expand_vertical(
 def _split(state: dace.SDFGState, map_entry: dace_nodes.MapEntry) -> int:
     """Give every component of the map body but the first its own copy of the map."""
     map_exit = state.exit_node(map_entry)
+    # the scope tree is not valid while a component is being moved
+    parent_entry = state.entry_node(map_entry)
+    parent_exit = state.exit_node(parent_entry)
     components = _components(state, map_entry)
     for i, component in enumerate(components[1:], start=1):
         new_map = copy.deepcopy(map_entry.map)
@@ -133,9 +136,9 @@ def _split(state: dace.SDFGState, map_entry: dace_nodes.MapEntry) -> int:
             state.add_edge(edge.src, edge.src_conn, new_exit, edge.dst_conn, edge.data)
             state.remove_edge(edge)
         if not state.in_edges(new_entry):
-            state.add_nedge(state.entry_node(map_entry), new_entry, dace.Memlet())
+            state.add_nedge(parent_entry, new_entry, dace.Memlet())
         if not state.out_edges(new_exit):
-            state.add_nedge(new_exit, state.exit_node(map_exit), dace.Memlet())
+            state.add_nedge(new_exit, parent_exit, dace.Memlet())
     for conn in list(map_entry.out_connectors):
         if not list(state.out_edges_by_connector(map_entry, conn)):
             for outer in list(state.in_edges_by_connector(map_entry, f"IN_{conn[len('OUT_') :]}")):
