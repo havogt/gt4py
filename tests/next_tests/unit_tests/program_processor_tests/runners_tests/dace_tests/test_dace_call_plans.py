@@ -261,3 +261,31 @@ def test_plan_holds_no_arguments(testee, stats):
     gc.collect()
     assert buffer() is None
     assert not testee._compiled_programs.call_plans.plans
+
+
+def _graph_counts(program):
+    counts = []
+    for replay, _ in program._compiled_programs.call_plans.plans.values():
+        cells = zip(replay.__code__.co_freevars, replay.__closure__ or ())
+        counts.append(next((len(c.cell_contents) for n, c in cells if n == "graphs"), None))
+    return counts
+
+
+@pytest.mark.requires_gpu
+def test_cuda_graphs(stats, monkeypatch):
+    cp = pytest.importorskip("cupy")
+    from gt4py.next.program_processors.runners.dace import run_dace_gpu
+
+    monkeypatch.setattr(config, "CALL_PLANS_CUDA_GRAPHS", True)
+    monkeypatch.setattr(config, "CALL_PLANS_CUDA_GRAPHS_MAX", 2)
+    testee = axpy.with_backend(run_dace_gpu)
+    a = gtx.as_field([IDim], cp.arange(SIZE, dtype=np.float64))
+    out = gtx.as_field([IDim], cp.zeros(SIZE))
+    for s, z in ((2.0, 1.0), (3.0, 1.0), (2.0, 4.0), (5.0, 1.0), (2.0, 1.0)):
+        testee(a, s, gtx.as_field([], cp.array(z)), out, offset_provider={})
+        np.testing.assert_array_equal(out.asnumpy(), a.asnumpy() * s + z)
+    a.ndarray[:] = 10.0
+    testee(a, 2.0, gtx.as_field([], cp.array(1.0)), out, offset_provider={})
+    np.testing.assert_array_equal(out.asnumpy(), 21.0)
+    assert stats["hits"] == 5
+    assert _graph_counts(testee) == [2]
