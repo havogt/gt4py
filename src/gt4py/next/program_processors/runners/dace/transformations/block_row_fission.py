@@ -36,9 +36,10 @@ def gt_split_block_rows_by_output(
         per_level: Split inside the vertical loop, so that every vertical level of a block
             writes its outputs one after the other. Otherwise each output of the whole
             block is written before the next one.
-        cut_shared: With `per_level`, also split dataflow that several outputs share, where it
-            hands scalars to the dataflow of single outputs: those scalars become arrays over
-            the cells of the block row, written by one map and read by the maps of the outputs.
+        cut_shared: Also split dataflow that several outputs share, where it hands scalars to
+            the dataflow of single outputs: those scalars become arrays over the iterations of
+            the map (a block row with `per_level`, else the whole block), written by one map and
+            read by the maps of the outputs. Maps of non-constant size are not cut.
 
     Returns:
         The number of maps that were added.
@@ -53,7 +54,13 @@ def gt_split_block_rows_by_output(
                 for map_entry in inner:
                     if _has_dynamic_inputs(map_entry):
                         continue
-                    plan = _plan_cut(nsdfg, state, map_entry) if cut_shared and per_level else {}
+                    plan = _plan_cut(nsdfg, state, map_entry) if cut_shared else {}
+                    if plan and per_level and len(map_entry.map.params) > 1:
+                        sizes = map_entry.map.range.size()[1:]
+                    else:
+                        sizes = map_entry.map.range.size()
+                    if any(dace.symbolic.issymbolic(n) for n in sizes):
+                        plan = {}
                     if not plan and len(_components(state, _body(state, map_entry))) < 2:
                         continue
                     if per_level and len(map_entry.map.params) > 1:
@@ -255,13 +262,17 @@ def _cut(
     """
     if not plan:
         return []
-    ((param, (begin, _, _)),) = zip(map_entry.map.params, map_entry.map.range.ranges)
-    cell = dace_subsets.Range.from_string(f"{param} - ({begin})")
+    cell = dace_subsets.Range.from_string(
+        ", ".join(
+            f"{param} - ({begin})"
+            for param, (begin, _, _) in zip(map_entry.map.params, map_entry.map.range.ranges)
+        )
+    )
     cuts = []
     for node, edges in plan.items():
         name, _ = sdfg.add_array(
             f"{node.data}_row",
-            (map_entry.map.range.size()[0],),
+            tuple(map_entry.map.range.size()),
             sdfg.arrays[node.data].dtype,
             transient=True,
             find_new_name=True,
@@ -289,7 +300,7 @@ def _reconnect(
     nested SDFG cannot read a scalar connector from an array.
     """
     for scalar, name, tasklet, cell, consumers in cuts:
-        whole = f"{name}[0:{template.range.size()[0]}]"
+        whole = f"{name}[{', '.join(f'0:{n}' for n in template.range.size())}]"
         writer = placed[tasklet][1]
         readers = [placed[dst][0] for dst, _, _ in consumers]
         writer.add_in_connector(f"IN_{name}")
