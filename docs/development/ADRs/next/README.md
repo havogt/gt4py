@@ -60,6 +60,7 @@ Writing a new ADR is simple:
 - [0011 - On The Fly Compilation](0011-On_The_Fly_Compilation.md)
 - [0012 - GridTools C++ OTF Steps](0012-GridTools_Cpp_OTF_Steps.md)
 - [0024 - Compilation Runners](0024-Compilation-Runners.md)
+- [0030 - Call Plans](0030-Call_Plans.md)
 - [0025 - Crash Consistent Build Caches](0025-Crash_Consistent_Build_Caches.md)
 
 ### Testing
