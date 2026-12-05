@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -19,7 +20,7 @@ from gt4py._core import definitions as core_defs
 from gt4py.next import common as gtx_common, config, utils as gtx_utils
 from gt4py.next.instrumentation import metrics
 from gt4py.next.otf import call_plan
-from gt4py.next.program_processors.runners.dace import sdfg_callable
+from gt4py.next.program_processors.runners.dace import cuda_graphs, sdfg_callable
 from gt4py.next.program_processors.runners.dace.workflow import common as gtx_wfdcommon
 
 
@@ -46,6 +47,7 @@ class DaCeDecoratedProgram:
         device_type: core_defs.DeviceType = core_defs.DeviceType.CPU,
     ) -> None:
         self._fun = fun
+        self._device_type = device_type
         # Retrieve metrics level from GT4Py environment variable.
         self._collect_time = metrics.is_level_enabled(metrics.PERFORMANCE)
         self._collect_time_arg = np.array(
@@ -123,6 +125,9 @@ class DaCeDecoratedProgram:
         init_argv = fun.csdfg_init_argv
         fast_call = fun.sdfg_program.fast_call
 
+        if config.CALL_PLANS_CUDA_GRAPHS and self._device_type == core_defs.DeviceType.CUDA:
+            return _graph_replay(argv, init_argv, fast_call, conversions)
+
         def replay(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
             for i, ctype, is_kw, src, zero_dim in conversions:
                 value = kwargs[src] if is_kw else args[src]  # type: ignore[index]  # `src` is a str iff `is_kw`
@@ -137,3 +142,72 @@ class DaCeDecoratedProgram:
         This method should be called before the first call to the program.
         """
         self._fun.external_workspace = external_workspace
+
+
+def _graph_replay(
+    argv: list[Any], init_argv: Any, fast_call: Callable, conversions: list[tuple]
+) -> Callable[[tuple[Any, ...], dict[str, Any]], None]:
+    """Replay the call as a CUDA graph, captured once per set of scalar values.
+
+    The code is compiled for the per-thread default stream (see `set_dace_config`), on which the
+    graph is captured and launched. A program whose call can't be captured, e.g. because it
+    synchronizes with the host, is replayed by plain calls.
+    """
+    from cupy.cuda import runtime
+
+    stream = runtime.streamPerThread
+    graphs: dict[tuple, int] = {}
+    capturable = True
+
+    def capture() -> int | None:
+        nonlocal capturable
+        runtime.streamBeginCapture(stream, runtime.streamCaptureModeRelaxed)
+        try:
+            fast_call(argv, init_argv, do_gpu_check=True)
+        except Exception:
+            capturable = False
+        try:
+            graph = runtime.streamEndCapture(stream)
+        except runtime.CUDARuntimeError:
+            capturable = False
+            return None
+        if not capturable:
+            runtime.graphDestroy(graph)
+            return None
+        try:
+            return runtime.graphInstantiate(graph)
+        except runtime.CUDARuntimeError:
+            capturable = False
+            return None
+        finally:
+            runtime.graphDestroy(graph)
+
+    def replay(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        for i, ctype, is_kw, src, zero_dim in conversions:
+            value = kwargs[src] if is_kw else args[src]
+            argv[i] = ctype(value.as_scalar() if zero_dim else value)
+        if cuda_graphs.capturing():  # recorded into the enclosing graph
+            fast_call(argv, init_argv, do_gpu_check=False)
+            return
+        values = tuple(argv[c[0]].value for c in conversions)
+        if (graph := graphs.get(values)) is None:
+            if capturable and len(graphs) < config.CALL_PLANS_CUDA_GRAPHS_MAX:
+                graph = capture()
+            if graph is None:
+                fast_call(argv, init_argv, do_gpu_check=config.DEBUG)
+                return
+            graphs[values] = graph
+        runtime.graphLaunch(graph, stream)
+
+    weakref.finalize(replay, _destroy_graphs, graphs)
+    return replay
+
+
+def _destroy_graphs(graphs: dict[tuple, int]) -> None:
+    from cupy.cuda import runtime
+
+    for graph in graphs.values():
+        try:
+            runtime.graphExecDestroy(graph)
+        except Exception:  # the CUDA context may be gone at exit
+            pass
