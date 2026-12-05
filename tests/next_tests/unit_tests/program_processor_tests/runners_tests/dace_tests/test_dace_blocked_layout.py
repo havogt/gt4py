@@ -17,6 +17,7 @@ from gt4py.next.instrumentation import hooks
 from gt4py.next.otf import runners
 from gt4py.next.program_processors.runners import gtfn
 from gt4py.next.program_processors.runners.dace import make_dace_backend
+from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
 from gt4py.next.program_processors.runners.dace.transformations import blocked_layout
 
 
@@ -144,6 +145,24 @@ def test_fused_block_loops(block_size, monkeypatch, request):
     )
     _check_blocked_fields(block_size, ("vn", "w", *OUTPUTS), gpu=False)
     assert merged
+
+
+@pytest.mark.parametrize("block_size", [4, 32])
+def test_interchanged_block_scans(block_size, monkeypatch, request):
+    monkeypatch.setenv("GT4PY_DACE_BLOCK_SCAN_INTERCHANGE", "1")
+    # translate in this process, where the pass is patched
+    monkeypatch.setattr(config, "BUILD_JOBS_MODE", config.BuildJobsMode.SERIAL)
+    runners.reset_default_runner()
+    request.addfinalizer(runners.reset_default_runner)
+    counts = []
+    interchange = gtx_transformations.gt_interchange_block_scans
+    monkeypatch.setattr(
+        gtx_transformations,
+        "gt_interchange_block_scans",
+        lambda sdfg: counts.append(interchange(sdfg)) or counts[-1],
+    )
+    _check_blocked_fields(block_size, ("vn", "w", *OUTPUTS), gpu=False)
+    assert sum(counts) > 0
 
 
 def _check_blocked_fields(block_size, blocked, gpu):
