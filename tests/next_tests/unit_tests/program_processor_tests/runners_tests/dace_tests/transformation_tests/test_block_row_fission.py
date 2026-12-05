@@ -93,3 +93,21 @@ def test_split_block_rows_keeps_shared_dataflow():
     sdfg = _make_sdfg(shared=True)
     assert gtx_transformations.gt_split_block_rows_by_output(sdfg, per_level=False) == 1
     assert len(_inner_maps(sdfg)) == 2
+
+
+def test_split_block_rows_cuts_shared_scalar():
+    sdfg = _make_sdfg(shared=True)
+    assert (
+        gtx_transformations.gt_split_block_rows_by_output(sdfg, per_level=True, cut_shared=True)
+        == 3
+    )
+    sdfg.validate()
+    assert sorted(tuple(m.params) for m in _inner_maps(sdfg)) == [("i",)] * 4 + [("k",)]
+    assert sdfg.arrays["tmp_row"].shape == (32,)
+
+    a = np.random.rand(64, 5)
+    b, c, d = np.zeros_like(a), np.zeros_like(a), np.zeros_like(a)
+    sdfg(a=a, b=b, c=c, d=d)
+    assert np.array_equal(b, 2.0 * a)
+    assert np.array_equal(c, 3.0 * a)
+    assert np.array_equal(d, np.full_like(a, 7.0))

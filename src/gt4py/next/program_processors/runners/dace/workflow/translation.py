@@ -559,7 +559,9 @@ class DaCeTranslator(
             gtx_transformations.gt_single_element_copies_to_tasklets(sdfg)
             if blocked_fields and (fission := os.environ.get("GT4PY_DACE_BLOCK_ROW_FISSION")):
                 gtx_transformations.gt_split_block_rows_by_output(
-                    sdfg, per_level=fission == "level"
+                    sdfg,
+                    per_level=fission.startswith("level"),
+                    cut_shared=fission == "level_shared",
                 )
                 sdfg.validate()
 
