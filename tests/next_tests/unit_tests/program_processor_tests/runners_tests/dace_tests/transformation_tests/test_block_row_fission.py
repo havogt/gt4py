@@ -21,17 +21,17 @@ from . import util
 
 
 def _make_sdfg(shared: bool) -> dace.SDFG:
-    """A block loop over `i` whose inner `(k, i)` map writes `b = 2a` and `c = 3a`.
+    """A block loop over `i` whose inner `(k, i)` map writes `b = 2a`, `c = 3a` and `d = 7`.
 
-    With `shared`, both outputs come from one intermediate, so the body is one component.
+    With `shared`, `b` and `c` come from one intermediate. `d` reads no input.
     """
     sdfg = dace.SDFG(util.unique_name("block_row_fission"))
     state = sdfg.add_state(is_start_block=True)
-    for name in "abc":
+    for name in "abcd":
         sdfg.add_array(name, shape=(64, 5), dtype=dace.float64, transient=False)
     sdfg.add_scalar("tmp", dtype=dace.float64, transient=True)
 
-    a, b, c = (state.add_access(name) for name in "abc")
+    a, b, c, d = (state.add_access(name) for name in "abcd")
     bme, bmx = state.add_map("blk", ndrange={"__blk_i": "0:64:32"})
     me, mx = state.add_map("inner", ndrange={"k": "0:5", "i": "__blk_i:__blk_i+32"})
     if shared:
@@ -53,6 +53,10 @@ def _make_sdfg(shared: bool) -> dace.SDFG:
         state.add_memlet_path(
             t, mx, bmx, out, src_conn="__out", memlet=dace.Memlet(f"{out.data}[i, k]")
         )
+    t = state.add_tasklet("seven", {}, {"__out"}, "__out = 7.0")
+    state.add_nedge(bme, me, dace.Memlet())
+    state.add_nedge(me, t, dace.Memlet())
+    state.add_memlet_path(t, mx, bmx, d, src_conn="__out", memlet=dace.Memlet("d[i, k]"))
     sdfg.validate()
     return sdfg
 
@@ -69,22 +73,23 @@ def _inner_maps(sdfg: dace.SDFG) -> list[dace_nodes.Map]:
 @pytest.mark.parametrize("per_level", [False, True])
 def test_split_block_rows_by_output(per_level: bool):
     sdfg = _make_sdfg(shared=False)
-    assert gtx_transformations.gt_split_block_rows_by_output(sdfg, per_level=per_level) == 1
+    assert gtx_transformations.gt_split_block_rows_by_output(sdfg, per_level=per_level) == 2
     sdfg.validate()
     params = sorted(tuple(m.params) for m in _inner_maps(sdfg))
     if per_level:
-        assert params == [("i",), ("i",), ("k",)]
+        assert params == [("i",), ("i",), ("i",), ("k",)]
     else:
-        assert params == [("k", "i"), ("k", "i")]
+        assert params == [("k", "i"), ("k", "i"), ("k", "i")]
 
     a = np.random.rand(64, 5)
-    b, c = np.zeros_like(a), np.zeros_like(a)
-    sdfg(a=a, b=b, c=c)
+    b, c, d = np.zeros_like(a), np.zeros_like(a), np.zeros_like(a)
+    sdfg(a=a, b=b, c=c, d=d)
     assert np.array_equal(b, 2.0 * a)
     assert np.array_equal(c, 3.0 * a)
+    assert np.array_equal(d, np.full_like(a, 7.0))
 
 
 def test_split_block_rows_keeps_shared_dataflow():
     sdfg = _make_sdfg(shared=True)
-    assert gtx_transformations.gt_split_block_rows_by_output(sdfg) == 0
-    assert len(_inner_maps(sdfg)) == 1
+    assert gtx_transformations.gt_split_block_rows_by_output(sdfg, per_level=False) == 1
+    assert len(_inner_maps(sdfg)) == 2
