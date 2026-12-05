@@ -27,7 +27,7 @@ _TILE_PREFIX = "__blk"
 
 
 def gt_split_block_rows_by_output(
-    sdfg: dace.SDFG, per_level: bool = True, cut_shared: bool = False
+    sdfg: dace.SDFG, per_level: bool = True, cut_shared: bool = False, cut_split: bool = False
 ) -> int:
     """Split every map directly inside a block loop along its independent components.
 
@@ -56,7 +56,11 @@ def gt_split_block_rows_by_output(
                     if _has_dynamic_inputs(map_entry):
                         continue
                     split = len(_components(state, _body(state, map_entry))) > 1
-                    plan = _plan_cut(nsdfg, state, map_entry) if cut_shared and not split else {}
+                    plan = (
+                        _plan_cut(nsdfg, state, map_entry)
+                        if cut_shared and (cut_split or not split)
+                        else {}
+                    )
                     if plan and per_level and len(map_entry.map.params) > 1:
                         sizes = map_entry.map.range.size()[1:]
                     else:
