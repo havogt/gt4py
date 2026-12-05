@@ -72,6 +72,7 @@ from .simplify import (
     gt_simplify,
     gt_substitute_compiletime_symbols,
 )
+from .single_element_copies import gt_single_element_copies_to_tasklets
 from .single_state_global_self_copy_elimination import (
     SingleStateGlobalDirectSelfCopyElimination,
     SingleStateGlobalSelfCopyElimination,
@@ -153,6 +154,7 @@ __all__ = [
     "gt_set_gpu_blocksize",
     "gt_set_iteration_order",
     "gt_simplify",
+    "gt_single_element_copies_to_tasklets",
     "gt_split_access_nodes",
     "gt_substitute_compiletime_symbols",
     "gt_vertical_map_split_fusion",

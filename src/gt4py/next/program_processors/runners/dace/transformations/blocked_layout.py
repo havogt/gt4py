@@ -556,7 +556,12 @@ def _spread(h: sympy.Expr, block_size: int, block_stride: dace.symbol) -> sympy.
 
 
 def _spread_py(h: str, block_size: int, block_stride: dace.symbol) -> str:
-    return f"((({h}) // {block_size}) * ({block_stride} - {block_size}) + ({h}))"
+    # dace emits `//` as C's truncating `/`, which costs a sign fix-up on every gather
+    if block_size & (block_size - 1) == 0:
+        blk = f"(({h}) >> {block_size.bit_length() - 1})"
+    else:
+        blk = f"(({h}) // {block_size})"
+    return f"({blk} * ({block_stride} - {block_size}) + ({h}))"
 
 
 def _full_h(subset: dace_subsets.Range, desc: dace.data.Array) -> dace_subsets.Range:
