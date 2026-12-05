@@ -17,8 +17,10 @@ independent lanes that read consecutive memory.
 from __future__ import annotations
 
 import copy
+from typing import Any
 
 import dace
+import sympy
 from dace import data as dace_data, subsets as dace_subsets
 from dace.sdfg import nodes as dace_nodes, propagation as dace_propagation
 from dace.sdfg.state import LoopRegion
@@ -190,7 +192,73 @@ def _interchange(
     if block_param not in scan.symbol_mapping:
         scan.symbol_mapping[block_param] = block_param
         scan.sdfg.add_symbol(block_param, defined.get(block_param, dace.int64))
+    if _is_aligned(block.map.range.ranges[0][0], width) and _within_block(
+        map_entry.map.range.ranges[0], block_param, width
+    ):
+        _index_blocks_by_block(scan, param, block_param, width)
     _vectorize_states(scan.sdfg, rows, map_entry.map, width, column, whole)
+
+
+def _is_aligned(value: Any, width: int) -> bool:
+    coeff, rest = dace.symbolic.pystr_to_symbolic(value).as_coeff_Mul()
+    return (
+        coeff.is_Integer
+        and int(coeff) % width == 0
+        and (rest == 1 or isinstance(rest, dace.symbolic.int_floor))
+    )
+
+
+def _within_block(rng: tuple, block_param: str, width: int) -> bool:
+    begin, end, _ = rng
+    first, last = f"{block_param}", f"{block_param} + {width - 1}"
+    return (
+        str(begin) == first or (isinstance(begin, sympy.Max) and first in map(str, begin.args))
+    ) and (str(end) == last or (isinstance(end, sympy.Min) and last in map(str, end.args)))
+
+
+def _index_blocks_by_block(
+    scan: dace_nodes.NestedSDFG, param: str, block_param: str, width: int
+) -> None:
+    """Replace `(param + c) // width` by `(block_param + c) // width` in the scan's memlets.
+
+    The column lies in the block, the block starts at a multiple of `width` and `c` is zero
+    (the horizontal origin of a blocked field), so both are the same block. Left per column,
+    the block index of a blocked field is a division in every lane of the column loop.
+    """
+    zero = {
+        sym
+        for sym, value in scan.symbol_mapping.items()
+        if dace.symbolic.pystr_to_symbolic(value) == 0
+    }
+    block = dace.symbolic.pystr_to_symbolic(block_param)
+
+    def is_column_block(e: sympy.Basic) -> bool:
+        if not isinstance(e, dace.symbolic.int_floor) or e.args[1] != width:
+            return False
+        offset = e.args[0] - dace.symbolic.pystr_to_symbolic(param)
+        return (
+            param not in map(str, offset.free_symbols)
+            and {str(s) for s in offset.free_symbols} <= zero
+        )
+
+    def to_block(e: sympy.Basic) -> sympy.Basic:
+        (col,) = (s for s in e.args[0].free_symbols if str(s) == param)
+        return e.func(e.args[0].subs(col, block), e.args[1])
+
+    for state in scan.sdfg.states():
+        for e in state.edges():
+            for attr in ("subset", "other_subset"):
+                subset = getattr(e.data, attr)
+                if isinstance(subset, dace_subsets.Range):
+                    subset.ranges = [
+                        tuple(
+                            r.replace(is_column_block, to_block)
+                            if isinstance(r, sympy.Basic)
+                            else r
+                            for r in rng
+                        )
+                        for rng in subset.ranges
+                    ]
 
 
 def _route_init(
