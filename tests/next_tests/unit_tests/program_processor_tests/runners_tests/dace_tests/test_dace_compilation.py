@@ -251,7 +251,7 @@ def test_compiler_flags_change_artifact(
 
 
 @pytest.mark.parametrize("device_type", [core_defs.DeviceType.CPU, core_defs.DeviceType.CUDA])
-def test_construction_does_not_query_the_device(device_type):
+def test_device_is_queried_on_first_use_and_only_for_gpu(device_type):
     # Toolchains are constructed at import; a device query there creates a CUDA context.
     with mock.patch.object(
         dace_wf_compilation.gtx_wfdcommon.gtx_compilation_common, "get_device_arch"
@@ -264,7 +264,7 @@ def test_construction_does_not_query_the_device(device_type):
         get_device_arch.assert_not_called()
 
         compiler.dace_config_nondefaults  # noqa: B018 [useless-expression]
-        get_device_arch.assert_called()
+        assert get_device_arch.called == (device_type != core_defs.DeviceType.CPU)
 
 
 def test_cmake_build_type_changes_artifact(program_source):
