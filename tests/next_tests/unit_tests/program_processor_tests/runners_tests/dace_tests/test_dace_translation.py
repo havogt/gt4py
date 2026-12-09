@@ -759,7 +759,7 @@ def test_generate_sdfg_gpu_trace_markers(
         unstructured_horizontal_has_unit_stride=False,
         use_metrics=False,
         add_gpu_trace_markers=add_gpu_trace_markers,
-    ).generate_sdfg(ir, offset_provider={}, column_axis=None)
+    ).generate_sdfg(ir, offset_provider={})
 
     expected = add_gpu_trace_markers and device_type != core_defs.DeviceType.CPU
     assert instrumented == ([sdfg] if expected else [])
