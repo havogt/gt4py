@@ -269,10 +269,10 @@ class BaseTemplate(Template):
         frame = inspect.currentframe()
         try:
             if frame is not None and frame.f_back is not None and frame.f_back.f_back is not None:
-                (filename, lineno, _, _, _) = inspect.getframeinfo(frame.f_back.f_back)
-                self.definition_loc = (filename, lineno)
-        except Exception:
-            pass
+                # Not `inspect.getframeinfo`: it reads the source file and scans `sys.modules`,
+                # which loads lazy submodules (e.g. `cupy.testing`, which imports pytest).
+                caller = frame.f_back.f_back
+                self.definition_loc = (caller.f_code.co_filename, caller.f_lineno)
         finally:
             del frame
 
