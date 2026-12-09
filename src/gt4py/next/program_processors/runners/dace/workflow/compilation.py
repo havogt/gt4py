@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import json
 import os
 import pathlib
@@ -316,15 +317,17 @@ class DaCeCompiler(
     cmake_build_type: config.CMakeBuildType = dataclasses.field(
         default_factory=lambda: config.CMAKE_BUILD_TYPE
     )
-    # we store the non-default values of `dace.Config` in order to include it in the stage fingerprint
-    dace_config_nondefaults: dict[str, Any] = dataclasses.field(init=False)
 
-    def __post_init__(self) -> None:
+    @functools.cached_property
+    def dace_config_nondefaults(self) -> dict[str, Any]:
+        """Non-default values of `dace.Config`, whose fingerprint names the build folder."""
+        # Not computed at construction: the configuration queries the device architecture,
+        # which creates a CUDA context, and toolchains are constructed at import.
         with gtx_wfdcommon.dace_context(
             device_type=self.device_type,
             cmake_build_type=self.cmake_build_type,
         ):
-            object.__setattr__(self, "dace_config_nondefaults", dace.Config._data.nondefaults())
+            return dace.Config._data.nondefaults()
 
     def lookup(self, inp: SDFGExtensionSource) -> DaCeCompilationArtifact | None:
         """Return the artifact of a completed build of `inp`, or None, without building."""
