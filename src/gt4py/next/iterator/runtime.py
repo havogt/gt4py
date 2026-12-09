@@ -14,8 +14,6 @@ import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
-import devtools
-
 from gt4py._core import definitions as core_defs, types as core_types
 from gt4py.next import common, config
 from gt4py.next.iterator import builtins, dispatcher
@@ -67,6 +65,8 @@ class FendefDispatcher:
         fencil_definition = trace_fencil_definition(self.definition, args)
 
         if config.DEBUG:
+            import devtools
+
             devtools.debug(fencil_definition)
         return fencil_definition
 

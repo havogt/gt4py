@@ -12,8 +12,6 @@ import dataclasses
 import functools
 from typing import Any, Optional, Sequence, cast
 
-import devtools
-
 from gt4py.eve import NodeTranslator, traits
 from gt4py.next import common, config, errors, utils
 from gt4py.next.ffront import (
@@ -137,6 +135,8 @@ def past_to_gtir(inp: ConcretePASTProgramDef) -> stages.CompilableProgramDef:
     compile_time_args = dataclasses.replace(inp.args, args=args, kwargs=kwargs)
 
     if config.DEBUG or inp.data.debug:
+        import devtools
+
         devtools.debug(itir_program)
 
     return stages.CompilableProgramDef(data=itir_program, args=compile_time_args)
