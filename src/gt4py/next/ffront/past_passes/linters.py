@@ -45,7 +45,7 @@ def lint_undefined_symbols(
 
 
 def linter_factory(
-    cached: bool = True, adapter: bool = True
+    cached: bool = False, adapter: bool = True
 ) -> workflow.Workflow[PASTProgramDef, PASTProgramDef]:
     wf: workflow.Workflow[PASTProgramDef, PASTProgramDef] = workflow.StepSequence(
         (lint_misnamed_functions, lint_undefined_symbols)

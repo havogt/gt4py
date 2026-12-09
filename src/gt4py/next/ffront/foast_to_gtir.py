@@ -41,7 +41,7 @@ def foast_to_gtir(inp: ffront_stages.FOASTOperatorDef) -> itir.FunctionDefinitio
 
 
 def foast_to_gtir_factory(
-    cached: bool = True,
+    cached: bool = False,
 ) -> workflow.Workflow[FOASTOperatorDef, itir.FunctionDefinition]:
     """Wrap `foast_to_gtir` into a chainable and, optionally, cached workflow step."""
     wf = foast_to_gtir

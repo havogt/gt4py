@@ -99,7 +99,7 @@ def func_to_foast(inp: DSLFieldOperatorDef) -> FOASTOperatorDef:
 
 
 def func_to_foast_factory(
-    cached: bool = True,
+    cached: bool = False,
 ) -> workflow.Workflow[DSLFieldOperatorDef, FOASTOperatorDef]:
     """Wrap `func_to_foast` in a chainable and optionally cached workflow step."""
     wf = workflow.make_step(func_to_foast)

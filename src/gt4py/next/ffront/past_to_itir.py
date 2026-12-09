@@ -143,7 +143,7 @@ def past_to_gtir(inp: ConcretePASTProgramDef) -> stages.CompilableProgramDef:
 
 
 def past_to_gtir_factory(
-    cached: bool = True,
+    cached: bool = False,
 ) -> workflow.Workflow[ConcretePASTProgramDef, stages.CompilableProgramDef]:
     wf = workflow.make_step(past_to_gtir)
     if cached:

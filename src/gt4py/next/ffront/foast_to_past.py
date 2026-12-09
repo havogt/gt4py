@@ -182,7 +182,7 @@ def operator_to_program_factory(
     foast_to_itir_step: Optional[
         workflow.Workflow[ConcreteFOASTOperatorDef, itir.FunctionDefinition]
     ] = None,
-    cached: bool = True,
+    cached: bool = False,
 ) -> workflow.Workflow[ConcreteFOASTOperatorDef, ConcretePASTProgramDef]:
     """Optionally wrap `OperatorToProgram` in a `CachedStep`."""
     wf: workflow.Workflow[ConcreteFOASTOperatorDef, ConcretePASTProgramDef] = OperatorToProgram(

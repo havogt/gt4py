@@ -36,7 +36,7 @@ def transform_program_args(
 
 
 def transform_program_args_factory(
-    cached: bool = True,
+    cached: bool = False,
 ) -> workflow.Workflow[ffront_stages.ConcretePASTProgramDef, ffront_stages.ConcretePASTProgramDef]:
     wf = transform_program_args
     if cached:

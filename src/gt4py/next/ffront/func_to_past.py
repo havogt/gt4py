@@ -72,7 +72,7 @@ def func_to_past(inp: DSLProgramDef) -> PASTProgramDef:
     )
 
 
-def func_to_past_factory(cached: bool = True) -> workflow.Workflow[DSLProgramDef, PASTProgramDef]:
+def func_to_past_factory(cached: bool = False) -> workflow.Workflow[DSLProgramDef, PASTProgramDef]:
     """
     Wrap `func_to_past` in a chainable and optionally cached workflow step.
 
