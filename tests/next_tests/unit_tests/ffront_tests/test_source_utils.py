@@ -106,3 +106,32 @@ def test_values_are_looked_up_on_every_call(monkeypatch):
     assert get_closure_vars_from_function(_module_level_operator)["scale"] is scale
     monkeypatch.setitem(globals(), "scale", 42)
     assert get_closure_vars_from_function(_module_level_operator)["scale"] == 42
+
+
+def test_source_definition_is_read_once_per_code_object(monkeypatch):
+    first = source_utils.make_source_definition_from_function(_module_level_operator)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("the source must not be read again")
+
+    monkeypatch.setattr(source_utils.inspect, "getsourcelines", fail)
+
+    assert source_utils.make_source_definition_from_function(_module_level_operator) is first
+
+
+def test_identical_functions_in_different_files_keep_their_file(tmp_path):
+    import importlib.util
+
+    functions = []
+    for name in ("mod_a", "mod_b"):
+        path = tmp_path / f"{name}.py"
+        path.write_text("def f(x):\n    return x\n")
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        functions.append(module.f)
+    assert functions[0].__code__ == functions[1].__code__  # why the cache keys on identity
+
+    filenames = {source_utils.make_source_definition_from_function(f).filename for f in functions}
+
+    assert filenames == {str(tmp_path / "mod_a.py"), str(tmp_path / "mod_b.py")}

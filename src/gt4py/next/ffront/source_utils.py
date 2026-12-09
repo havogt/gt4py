@@ -82,7 +82,22 @@ def get_closure_vars_from_function(function: Callable) -> dict[str, Any]:
     return dict(sorted({**closure_vars, **nonlocals}.items()))
 
 
+#: Keyed by `id()` with the code object kept alive: code objects compare equal by value,
+#: and two textually identical functions in different files must not share an entry.
+_source_definitions: dict[int, tuple[types.CodeType, SourceDefinition]] = {}
+
+
 def make_source_definition_from_function(func: Callable | types.CodeType) -> SourceDefinition:
+    code = func if isinstance(func, types.CodeType) else getattr(func, "__code__", None)
+    if code is None or hasattr(func, "__wrapped__"):
+        return _make_source_definition(func)
+    entry = _source_definitions.get(id(code))
+    if entry is None or entry[0] is not code:
+        entry = _source_definitions[id(code)] = (code, _make_source_definition(code))
+    return entry[1]
+
+
+def _make_source_definition(func: Callable | types.CodeType) -> SourceDefinition:
     try:
         filename = str(pathlib.Path(inspect.getabsfile(func)).resolve())
         if not filename:
