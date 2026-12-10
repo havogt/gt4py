@@ -31,9 +31,10 @@ import numpy as np
 import xxhash
 
 from gt4py._core import definitions as core_defs
-from gt4py.next import backend as gtx_backend, common, utils as next_utils
+from gt4py.next import backend as gtx_backend, common, config, utils as next_utils
 from gt4py.next.embedded import nd_array_field
-from gt4py.next.otf import arguments, artifacts, runners, stages
+from gt4py.next.ffront import stages as ffront_stages
+from gt4py.next.otf import arguments, artifacts, runners, stages, workflow
 from gt4py.next.otf.compilation import cache as _cache
 
 
@@ -198,6 +199,28 @@ class _PreloadedArtifact:
         return self.program
 
 
+FRONTEND_CACHE_DIR_NAME = "frontend_cache"
+
+_frontend_caches: dict[int, tuple[Any, workflow.CachedStep]] = {}
+
+
+def _lower(backend: gtx_backend.Backend, inp: stages.ConcreteProgramDef) -> Any:
+    """Run the frontend transforms of `backend` on `inp`, persistently cached by the semantic fingerprint of `inp`."""
+    transforms = backend.transforms
+    if config.BUILD_CACHE_LIFETIME is not config.BuildCacheLifetime.PERSISTENT:
+        return transforms(inp)
+    entry = _frontend_caches.get(id(transforms))
+    if entry is None or entry[0] is not transforms:
+        cached = workflow.CachedStep.persistent(
+            transforms,
+            input_fingerprinter=ffront_stages.semantic_fingerprinter,
+            cache=_cache.get_cache_base_path(config.BuildCacheLifetime.PERSISTENT)
+            / FRONTEND_CACHE_DIR_NAME,
+        )
+        entry = _frontend_caches[id(transforms)] = (transforms, cached)
+    return entry[1](inp)
+
+
 def make_compilation_task(
     backend: gtx_backend.Backend,
     definition_stage: Any,
@@ -229,8 +252,8 @@ def make_compilation_task(
     # Frontend lowering happens here, main-side: decorators rebind the user's
     # function module attribute, so the raw `types.FunctionType` must not cross
     # a process boundary; the lowered `CompilableProgramDef` is pickle-safe.
-    compilable = backend.transforms(
-        stages.ConcreteProgramDef(data=definition_stage, args=compile_time_args)
+    compilable = _lower(
+        backend, stages.ConcreteProgramDef(data=definition_stage, args=compile_time_args)
     )
     lookup = getattr(backend.executor, "lookup", None)
     return runners.CompilationTask(
