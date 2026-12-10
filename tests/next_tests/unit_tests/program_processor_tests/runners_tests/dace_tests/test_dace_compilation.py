@@ -14,6 +14,7 @@ workspace handling of ``CompiledDaceProgram`` / ``DaCeCompilationArtifact``.
 
 import contextlib
 import dataclasses
+import json
 import pathlib
 import pickle
 import unittest.mock as mock
@@ -443,3 +444,42 @@ def test_construct_arguments_skips_size_check_when_nbytes_missing():
     program.construct_arguments(alpha=1)
 
     program.sdfg_program.set_workspace.assert_called_once()
+
+
+def _sdfg_with_symbol_used_only_in_a_map() -> dace.SDFG:
+    sdfg = dace.SDFG("load_sdfg_test")
+    sdfg.add_array("a", ("N",), dace.float64)
+    sdfg.add_array("out", ("N",), dace.float64)
+    sdfg.add_symbol("start", dace.int32)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "double",
+        map_ranges={"i": "start:N"},
+        inputs={"x": dace.Memlet("a[i]")},
+        code="y = 2 * x",
+        outputs={"y": dace.Memlet("out[i]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_load_sdfg_keeps_signature_of_symbols_used_only_in_the_graph():
+    sdfg = _sdfg_with_symbol_used_only_in_a_map()
+
+    load_sdfg = dace.SDFG.from_json(json.loads(dace_wf_compilation._load_sdfg_json(sdfg)))
+
+    assert "start" in load_sdfg.arglist()
+    assert load_sdfg.arglist().keys() == sdfg.arglist().keys()
+    assert load_sdfg.signature() == sdfg.signature()
+    assert not any(
+        isinstance(node, dace_nodes.MapEntry) for node, _ in load_sdfg.all_nodes_recursive()
+    )
+
+
+def test_load_sdfg_falls_back_when_the_compiled_program_would_differ():
+    sdfg = _sdfg_with_symbol_used_only_in_a_map()
+    sdfg.add_array(
+        "workspace", (10,), dace.float64, transient=True, lifetime=dace.AllocationLifetime.External
+    )
+
+    assert dace_wf_compilation._load_sdfg_json(sdfg) is None
