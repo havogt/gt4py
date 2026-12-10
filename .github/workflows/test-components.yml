@@ -97,6 +97,31 @@ jobs:
           cache-dependency-glob: "uv.lock"
           python-version: ${{ matrix.python-version }}
 
+      # The build folder key does not include the versions of the libraries the
+      # generated code is compiled against, so the lock file is salted into the
+      # cache version id.
+      - name: Configure persistent gt4py.next build cache
+        if: ${{ matrix.nox-session.name == 'test_next' }}
+        shell: bash
+        run: |
+          lock_hash="${{ hashFiles('uv.lock') }}"
+          version_id="${lock_hash:0:16}"
+          slug="$(echo '${{ matrix.nox-session.args }}' | tr -c 'a-z0-9\n' '-')"
+          {
+            echo "GT4PY_BUILD_CACHE_LIFETIME=persistent"
+            echo "GT4PY_BUILD_CACHE_DIR=${{ runner.temp }}/gt4py"
+            echo "GT4PY_BUILD_CACHE_VERSION_ID=${version_id}"
+            echo "GT4PY_CACHE_KEY_PREFIX=gt4py-next-${{ runner.os }}-${{ matrix.python-version }}${slug}-${version_id}-"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache gt4py.next builds
+        if: ${{ matrix.nox-session.name == 'test_next' }}
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/gt4py/.gt4py_cache
+          key: ${{ env.GT4PY_CACHE_KEY_PREFIX }}${{ hashFiles('src/**', 'tests/next_tests/**') }}
+          restore-keys: ${{ env.GT4PY_CACHE_KEY_PREFIX }}
+
       - name: Run '${{ matrix.nox-session.name }}-${{ matrix.python-version }}(${{ matrix.nox-session.args }})' nox session
         shell: bash
         run: |
