@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import os
@@ -31,6 +32,66 @@ from gt4py.next.program_processors.runners.dace.workflow import (
 
 
 _COMPILE_COMPLETE_MARKER: Final = ".gt4py_compile_complete"
+_LOAD_SDFG_FILE: Final = "gt4py_load_sdfg.json"
+
+
+def _compiled_sdfg_view(sdfg: dace.SDFG) -> tuple:
+    """Everything `dace.CompiledSDFG` and the gt4py call path read from the SDFG they hold."""
+    arglist = sdfg.arglist()
+    has_gpu_code = any(
+        desc.storage == dace.dtypes.StorageType.GPU_Global for _, _, desc in sdfg.arrays_recursive()
+    ) or any(
+        isinstance(node, (dace.nodes.EntryNode, dace.nodes.ExitNode, dace.nodes.LibraryNode))
+        and node.schedule in dace.dtypes.GPU_SCHEDULES
+        for node, _ in sdfg.all_nodes_recursive()
+    )
+    return (
+        sdfg.name,
+        [(name, desc.as_arg(name=name)) for name, desc in arglist.items()],
+        sdfg.signature_arglist(with_types=False, arglist=arglist),
+        sorted(name for name in map(str, sdfg.free_symbols) if name in arglist),
+        sdfg.constants,
+        has_gpu_code,
+        {
+            desc.storage
+            for _, _, desc in sdfg.arrays_recursive()
+            if desc.lifetime == dace.dtypes.AllocationLifetime.External
+        },
+        sorted(name for name, desc in sdfg.arrays.items() if not desc.transient),
+        list(sdfg.arg_names),
+    )
+
+
+def _load_sdfg_json(sdfg: dace.SDFG) -> str | None:
+    """JSON of an SDFG without a dataflow graph that loads like `sdfg`, or None if there is none.
+
+    Deserializing the full SDFG dominates loading a cached program, but the compiled
+    program only reads its signature. The result is checked against `sdfg`, so a field
+    that drops out of the reduced SDFG falls back to the full one instead of changing
+    the call ABI.
+    """
+    load_sdfg = dace.SDFG(sdfg.name)
+    for name, desc in sdfg.arrays.items():
+        if not desc.transient:
+            load_sdfg.add_datadesc(name, copy.deepcopy(desc))
+    for name, stype in sdfg.symbols.items():
+        if name not in load_sdfg.symbols:
+            load_sdfg.add_symbol(name, stype)
+    load_sdfg.constants_prop = copy.deepcopy(sdfg.constants_prop)
+    load_sdfg.arg_names = list(sdfg.arg_names)
+    # `arglist` takes only the symbols the graph uses, so one interstate edge reads
+    # exactly the symbol arguments of `sdfg`, as a flat call to stay within the
+    # parser's nesting limit.
+    start = load_sdfg.add_state("start", is_start_block=True)
+    end = load_sdfg.add_state("end")
+    symbol_args = [name for name in sdfg.arglist() if name not in sdfg.arrays]
+    condition = f"min({', '.join(symbol_args)}, 0) <= 0" if symbol_args else "True"
+    load_sdfg.add_edge(start, end, dace.InterstateEdge(condition=condition))
+
+    load_json = json.dumps(load_sdfg.to_json())
+    if _compiled_sdfg_view(dace.SDFG.from_json(json.loads(load_json))) != _compiled_sdfg_view(sdfg):
+        return None
+    return load_json
 
 
 SDFGExtensionSource: TypeAlias = artifacts.ExtensionSource[
@@ -290,11 +351,17 @@ class DaCeCompiler(
             )
             if not library_path.exists():
                 return None
+            load_sdfg_file = sdfg_build_folder / _LOAD_SDFG_FILE
+            sdfg_json = (
+                load_sdfg_file.read_text()
+                if load_sdfg_file.exists()
+                else json.dumps(inp.program_source.source_code)
+            )
 
         assert inp.binding_source is not None
         return DaCeCompilationArtifact(
             library_path=library_path,
-            sdfg_json=json.dumps(inp.program_source.source_code),
+            sdfg_json=sdfg_json,
             binding_source_code=inp.binding_source.source_code,
             bind_func_name=self.bind_func_name,
             device_type=self.device_type,
@@ -351,13 +418,24 @@ class DaCeCompiler(
                 # set there, and with it off dace rebuilds over the existing library.
                 if not (dace.Config.get_bool("compiler", "use_cache") and library_path.is_file()):
                     marker.unlink(missing_ok=True)
+                load_sdfg_file = sdfg_build_folder / _LOAD_SDFG_FILE
+                # `compile` transforms `sdfg` in place: reduce it before.
+                if not (build_complete and load_sdfg_file.exists()):
+                    load_sdfg_file.unlink(missing_ok=True)
+                    if (load_json := _load_sdfg_json(sdfg)) is not None:
+                        load_sdfg_file.write_text(load_json)
                 sdfg.compile(validate=False, return_program_handle=False)
                 marker.touch()
+            sdfg_json = (
+                load_sdfg_file.read_text()
+                if load_sdfg_file.exists()
+                else json.dumps(inp.program_source.source_code)
+            )
 
         assert inp.binding_source is not None
         return DaCeCompilationArtifact(
             library_path=library_path,
-            sdfg_json=json.dumps(inp.program_source.source_code),
+            sdfg_json=sdfg_json,
             binding_source_code=inp.binding_source.source_code,
             bind_func_name=self.bind_func_name,
             device_type=self.device_type,
