@@ -220,3 +220,12 @@ if _dump_metrics_at_exit_env is not None:
 #: The default for whether to allow jit-compilation for a compiled program.
 #: This default can be overriden per program.
 ENABLE_JIT_DEFAULT: bool = env_flag_to_bool("GT4PY_ENABLE_JIT_DEFAULT", default=True)
+
+
+#: Replay repeated program calls with the same field buffers through a cached argument vector
+#: (dace backend only), see `gt4py.next.otf.call_plan`.
+CALL_PLANS: bool = env_flag_to_bool("GT4PY_CALL_PLANS", default=False)
+
+
+#: Maximum number of call plans per program; older ones are evicted.
+CALL_PLANS_MAX: int = env_flag_to_int("GT4PY_CALL_PLANS_MAX", default=8)
