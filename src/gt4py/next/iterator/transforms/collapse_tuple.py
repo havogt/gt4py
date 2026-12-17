@@ -180,6 +180,12 @@ class CollapseTuple(
     uids: utils.IDGeneratorPool
     enabled_transformations: Transformation = Transformation.all()  # noqa: RUF009 [function-call-in-dataclass-default-argument]
 
+    #: Results of `visit` (by `id`), which do not need to be visited again when they are part of a
+    #: transformed node. The nodes are stored to keep them alive, otherwise an `id` could be reused.
+    _visited: dict[tuple[int, bool], itir.Node] = dataclasses.field(
+        init=False, repr=False, default_factory=dict
+    )
+
     REINFER_TYPES = True
 
     PRESERVED_ANNEX_ATTRS = ("type", "domain")
@@ -262,8 +268,14 @@ class CollapseTuple(
     def visit(self, node, **kwargs):
         if cpm.is_call_to(node, "as_fieldop"):
             kwargs = {**kwargs, "within_stencil": True}
+        if not isinstance(node, itir.Expr):
+            return super().visit(node, **kwargs)
 
-        return super().visit(node, **kwargs)
+        if (id(node), kwargs["within_stencil"]) in self._visited:
+            return node
+        new_node = super().visit(node, **kwargs)
+        self._visited[id(new_node), kwargs["within_stencil"]] = new_node
+        return new_node
 
     def transform_collapse_make_tuple_tuple_get(
         self, node: itir.FunCall, **kwargs

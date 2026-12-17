@@ -10,10 +10,11 @@ from typing import Any, Dict, Optional, Set
 
 from gt4py.eve import NodeTranslator, PreserveLocationVisitor, SymbolTableTrait
 from gt4py.next.iterator import ir
+from gt4py.next.iterator.transforms.reuse_unchanged import ReuseUnchangedTranslator
 from gt4py.next.iterator.type_system import inference as type_inference
 
 
-class RemapSymbolRefs(PreserveLocationVisitor, NodeTranslator):
+class RemapSymbolRefs(PreserveLocationVisitor, ReuseUnchangedTranslator):
     # This pass preserves, but doesn't use the `type`, `recorded_shifts`, `domain` annex.
     PRESERVED_ANNEX_ATTRS = ("type", "recorded_shifts", "domain")
 
@@ -23,7 +24,10 @@ class RemapSymbolRefs(PreserveLocationVisitor, NodeTranslator):
     def visit_Lambda(self, node: ir.Lambda, *, symbol_map: Dict[str, ir.Node]):
         params = {str(p.id) for p in node.params}
         new_symbol_map = {k: v for k, v in symbol_map.items() if k not in params}
-        return ir.Lambda(params=node.params, expr=self.visit(node.expr, symbol_map=new_symbol_map))
+        if not new_symbol_map:
+            return node
+        expr = self.visit(node.expr, symbol_map=new_symbol_map)
+        return node if expr is node.expr else ir.Lambda(params=node.params, expr=expr)
 
     def generic_visit(self, node: ir.Node, **kwargs: Any):  # type: ignore[override]
         assert isinstance(node, SymbolTableTrait) == isinstance(node, ir.Lambda), (
