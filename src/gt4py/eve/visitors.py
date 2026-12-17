@@ -34,6 +34,23 @@ _IMMUTABLE_LEAF_TYPES: Final = (
 )
 
 
+def _is_leaf_class(value_class: type) -> bool:
+    if issubclass(value_class, (str, bytes)):
+        return True
+    return not (
+        issubclass(
+            value_class,
+            (
+                concepts.Node,
+                collections.abc.Sequence,
+                collections.abc.Set,
+                collections.abc.Mapping,
+            ),
+        )
+        or hasattr(value_class, "iter_children_values")
+    )
+
+
 class NodeVisitor:
     """Simple node visitor class based on :class:`ast.NodeVisitor`.
 
@@ -65,6 +82,11 @@ class NodeVisitor:
     with a custom ``visit()`` method, which wraps the call to the superclass'
     ``visit()`` and adds extra pre and post visit logic. Check :mod:`eve.traits`
     for further information.
+
+    The default :meth:`generic_visit` does not call :meth:`visit` for leaf values
+    (values without children, e.g. strings, numbers, enums or `None`) whose class
+    has no ``visit_LEAF_CLASS_NAME()`` method: such a call could only reach
+    ``generic_visit()`` again, which has nothing to do for a leaf.
 
     Note that return values are not forwarded to the caller in the default
     :meth:`generic_visit` implementation. If you want to return a value from
@@ -108,10 +130,26 @@ class NodeVisitor:
     #: unexpected behavior.
     _node_visitor_cache_: ClassVar[dict[type, str] | None] = None
 
+    #: Per value class, whether `generic_visit` skips visiting values of that class.
+    _skipped_leaf_cache_: ClassVar[dict[type, bool]] = {}
+
     def __init_subclass__(cls) -> None:
         super().__init_subclass__()
         if "_node_visitor_cache_" not in cls.__dict__:
             cls._node_visitor_cache_ = {}
+        if "_skipped_leaf_cache_" not in cls.__dict__:
+            cls._skipped_leaf_cache_ = {}
+
+    def _skips_leaf_class(self, value_class: type) -> bool:
+        skip = self.__class__._skipped_leaf_cache_.get(value_class, None)
+        if skip is None:
+            # Leaf dispatch has no base-class fallback (see `visit`), so only the exact name matters.
+            visitor_name = "visit_" + getattr(
+                value_class, "__datamodel_generic_name__", value_class.__name__
+            )
+            skip = _is_leaf_class(value_class) and not hasattr(self, visitor_name)
+            self.__class__._skipped_leaf_cache_[value_class] = skip
+        return skip
 
     def visit(self, node: concepts.RootNode, **kwargs: Any) -> Any:
         """
@@ -155,8 +193,18 @@ class NodeVisitor:
         return visitor(node, **kwargs)
 
     def generic_visit(self, node: concepts.RootNode, **kwargs: Any) -> Any:
-        for child in trees.iter_children_values(node):
-            self.visit(child, **kwargs)
+        children = (
+            node.iter_children_values()
+            if isinstance(node, concepts.Node)
+            else trees.iter_children_values(node)
+        )
+        skipped_leaf_cache = self.__class__._skipped_leaf_cache_
+        for child in children:
+            skip = skipped_leaf_cache.get(child.__class__, None)
+            if skip is None:
+                skip = self._skips_leaf_class(child.__class__)
+            if not skip:
+                self.visit(child, **kwargs)
 
         return None
 
@@ -195,7 +243,7 @@ class NodeTranslator(NodeVisitor):
                 **{
                     name: new_child
                     for name, child in node.iter_children_items()
-                    if (new_child := self.visit(child, **kwargs)) is not NOTHING
+                    if (new_child := self._visit_child(child, memo, **kwargs)) is not NOTHING
                 }
             )
             if self.PRESERVED_ANNEX_ATTRS and getattr(node, "__node_annex__", None):
@@ -213,7 +261,7 @@ class NodeTranslator(NodeVisitor):
             return node.__class__(  # type: ignore
                 new_child
                 for child in trees.iter_children_values(node)
-                if (new_child := self.visit(child, **kwargs)) is not NOTHING
+                if (new_child := self._visit_child(child, memo, **kwargs)) is not NOTHING
             )
 
         if isinstance(node, (dict, collections.abc.Mapping)):
@@ -222,11 +270,22 @@ class NodeTranslator(NodeVisitor):
                 {
                     name: new_child
                     for name, child in trees.iter_children_items(node)
-                    if (new_child := self.visit(child, **kwargs)) is not NOTHING
+                    if (new_child := self._visit_child(child, memo, **kwargs)) is not NOTHING
                 }
             )
 
         return copy.deepcopy(node, memo=memo)
+
+    def _visit_child(self, child: Any, memo: dict[int, Any] | None, **kwargs: Any) -> Any:
+        skip = self.__class__._skipped_leaf_cache_.get(child.__class__, None)
+        if skip is None:
+            skip = self._skips_leaf_class(child.__class__)
+        if skip:
+            # What `visit` -> `generic_visit` would return for the leaf.
+            if isinstance(child, _IMMUTABLE_LEAF_TYPES):
+                return child
+            return copy.deepcopy(child, memo=memo)
+        return self.visit(child, **kwargs)
 
     def visit(self, node: concepts.RootNode, **kwargs: Any) -> Any:
         new_node = super().visit(node, **kwargs)

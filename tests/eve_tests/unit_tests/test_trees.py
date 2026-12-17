@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import List, Union
 
+import sys
+
 import pytest
 
 from gt4py import eve
@@ -100,3 +102,20 @@ def test_iter_tree(tree):
         traversals.append([value for value in eve.trees.walk_values(tree, order)])
 
     assert all(len(traversals[0]) == len(t) for t in traversals)
+
+
+@pytest.mark.parametrize(
+    "walk",
+    [
+        eve.trees.pre_walk_values,
+        lambda tree: (value for _, value in eve.trees.pre_walk_items(tree)),
+        lambda tree: (value for _, value in eve.trees.post_walk_items(tree)),
+    ],
+)
+def test_walk_deep_tree(walk):
+    depth = 5 * sys.getrecursionlimit()
+    tree = SampleTree(children=[0])
+    for i in range(1, depth):
+        tree = SampleTree(children=[tree, i])
+
+    assert sorted(value for value in walk(tree) if isinstance(value, int)) == list(range(depth))
