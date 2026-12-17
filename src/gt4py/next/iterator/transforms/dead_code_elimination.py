@@ -64,6 +64,6 @@ def dead_code_elimination(
         )
         new_program = Simplify.apply(new_program)
         if new_program == program:
-            return program
+            return new_program
         program = new_program
     raise RuntimeError("Dead code elimination did not converge.")

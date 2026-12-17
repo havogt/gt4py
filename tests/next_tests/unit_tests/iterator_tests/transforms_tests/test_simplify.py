@@ -8,7 +8,9 @@
 
 import pytest
 
+from gt4py.eve import SourceLocation
 from gt4py.next.iterator.ir_utils import ir_makers as im
+from gt4py.next.iterator.transforms import simplify
 from gt4py.next.iterator.transforms.simplify import Simplify
 from gt4py.next.iterator.type_system import inference
 from gt4py.next.type_system import type_specifications as ts
@@ -160,22 +162,49 @@ def test_types_are_preserved():
         assert getattr(node, "type", None) == getattr(ref, "type", None)
 
 
-def test_linear_in_nesting_depth(monkeypatch):
+def test_input_is_not_modified():
+    a = im.ref("a", T)
+    testee = im.plus(a, 0)
+    testee.type = T
+    testee.location = SourceLocation("file", 1, 1)
+    assert Simplify.apply(testee) == a
+    assert a.location is None
+
+
+def _nested_lets(depth):
+    expr = im.ref(f"x{depth}")
+    for i in reversed(range(depth)):
+        expr = im.let(f"x{i + 1}", op(f"x{i}", f"x{i}"))(expr)
+    return expr
+
+
+def _nested_calls(depth):
+    expr = im.ref("a")
+    for _ in range(depth):
+        expr = im.call("f")(expr)
+    return im.let("f", im.lambda_("x")(im.not_("x")))(expr)
+
+
+@pytest.mark.parametrize("factory", [_nested_lets, _nested_calls])
+def test_linear_in_nesting_depth(monkeypatch, factory):
     visits = 0
-    orig = Simplify.visit
 
-    def counting_visit(self, node, **kwargs):
-        nonlocal visits
-        visits += 1
-        return orig(self, node, **kwargs)
+    def count_calls(cls):
+        orig = cls.visit
 
-    monkeypatch.setattr(Simplify, "visit", counting_visit)
+        def visit(self, *args, **kwargs):
+            nonlocal visits
+            visits += 1
+            return orig(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, "visit", visit)
+
+    count_calls(Simplify)
+    count_calls(simplify._Occurrences)
 
     def count(depth):
         nonlocal visits
-        expr = im.ref(f"x{depth}")
-        for i in reversed(range(depth)):
-            expr = im.let(f"x{i + 1}", op(f"x{i}", f"x{i}"))(expr)
+        expr = factory(depth)
         visits = 0
         Simplify.apply(expr)
         return visits

@@ -65,19 +65,21 @@ class _Occurrences:
             if isinstance(node.fun, itir.Lambda):
                 param_counts = self._visit_lambda(node.fun, counts)
                 for arg, count in zip(node.args, param_counts, strict=True):
-                    if count == 0:
-                        continue
-                    arg_counts: dict[str, int] = {}
-                    self.visit(arg, arg_counts)
-                    self._free_names[id(arg)] = (arg, frozenset(arg_counts))
-                    for name, arg_count in arg_counts.items():
-                        counts[name] = counts.get(name, 0) + arg_count
+                    if count > 0:
+                        self._visit_arg(arg, counts)
             elif _is_if(node) and (branch := _taken_branch(node, node.args[0])) is not None:
                 self.visit(branch, counts)
             else:
                 self.visit(node.fun, counts)
+                # the name might refer to a lambda function
+                is_user_function = (
+                    isinstance(node.fun, itir.SymRef) and node.fun.id not in builtins.BUILTINS
+                )
                 for arg in node.args:
-                    self.visit(arg, counts)
+                    if is_user_function:
+                        self._visit_arg(arg, counts)
+                    else:
+                        self.visit(arg, counts)
         elif isinstance(node, itir.Lambda):
             self._visit_lambda(node, counts)
         elif not isinstance(node, itir.Expr):
@@ -85,6 +87,14 @@ class _Occurrences:
                 for el in child if isinstance(child, list) else [child]:
                     if isinstance(el, itir.Node):
                         self.visit(el, counts)
+
+    def _visit_arg(self, node: itir.Expr, counts: dict[str, int]) -> None:
+        """Visit a node whose free names are needed later, to avoid visiting it again."""
+        arg_counts: dict[str, int] = {}
+        self.visit(node, arg_counts)
+        self._free_names[id(node)] = (node, frozenset(arg_counts))
+        for name, count in arg_counts.items():
+            counts[name] = counts.get(name, 0) + count
 
     def _visit_lambda(self, node: itir.Lambda, counts: dict[str, int]) -> tuple[int, ...]:
         names = [str(param.id) for param in node.params]
@@ -217,11 +227,8 @@ class Simplify(reuse_unchanged.ReuseUnchangedTranslator):
     def _fold(self, node: itir.FunCall) -> itir.Expr:
         new_node = self._constant_folding.fp_transform(node)
         assert isinstance(new_node, itir.Expr)
-        if new_node is not node:
-            if node.type is not None:
-                type_inference.reinfer(new_node)
-            if new_node.location is None:
-                new_node.location = node.location
+        if new_node is not node and node.type is not None:
+            type_inference.reinfer(new_node)
         return new_node
 
     def _visit_lambda_call(
