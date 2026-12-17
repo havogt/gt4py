@@ -262,7 +262,9 @@ def test_tree_like_registered_again_is_traversed():
             self.collected.append(value)
 
     eve.trees.register_tree_like(
-        Envelope, iter_values_fn=lambda _: iter(()), iter_items_fn=lambda _: iter(())
+        Envelope,
+        iter_values_fn=eve.trees.iter_children_values.dispatch(str),
+        iter_items_fn=eve.trees.iter_children_items.dispatch(str),
     )
     collector = Collector()
     collector.visit([Envelope(1)])
