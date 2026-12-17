@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
-from typing import List, Union
+import itertools
+import sys
+from typing import List, Optional, Union
 
 import pytest
 
@@ -100,3 +102,60 @@ def test_iter_tree(tree):
         traversals.append([value for value in eve.trees.walk_values(tree, order)])
 
     assert all(len(traversals[0]) == len(t) for t in traversals)
+
+
+class Chain(eve.concepts.Node):
+    value: int
+    next: Optional[Chain] = None
+
+
+@pytest.fixture
+def deep_chain():
+    depth = 5 * sys.getrecursionlimit()
+    chain = Chain(value=depth - 1)
+    for i in reversed(range(depth - 1)):
+        chain = Chain(value=i, next=chain)
+    Chain.update_forward_refs()
+    yield depth, chain
+
+
+@pytest.mark.parametrize(
+    "walk, reverse",
+    [
+        (eve.trees.pre_walk_values, False),
+        (lambda tree: (value for _, value in eve.trees.pre_walk_items(tree)), False),
+        (eve.trees.post_walk_values, True),
+        (lambda tree: (value for _, value in eve.trees.post_walk_items(tree)), True),
+    ],
+)
+def test_walk_deep_tree(deep_chain, walk, reverse):
+    depth, chain = deep_chain
+    values = [value.value for value in walk(chain) if isinstance(value, Chain)]
+
+    assert values == (list(reversed(range(depth))) if reverse else list(range(depth)))
+
+
+class LazyTree:
+    def __init__(self, children):
+        self.children = children
+
+
+eve.trees.register_tree_like(
+    LazyTree,
+    iter_values_fn=lambda tree: (child for child in tree.children),
+    iter_items_fn=lambda tree: enumerate(child for child in tree.children),
+)
+
+
+@pytest.mark.parametrize(
+    "walk, n_items",
+    [(eve.trees.pre_walk_values, 2), (eve.trees.pre_walk_items, 2), (eve.trees.post_walk_items, 1)],
+)
+def test_walk_pulls_children_lazily(walk, n_items):
+    def children():
+        yield LazyTree([])
+        raise AssertionError("second child requested")
+
+    tree = LazyTree(children())
+
+    assert len(list(itertools.islice(walk(tree), n_items))) == n_items
