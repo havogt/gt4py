@@ -98,7 +98,7 @@ class TraversalOrder(Enum):
     BFS_ORDER = "bfs"
 
 
-_END: Final = object()
+_END: Final[Any] = object()
 
 
 # The walks keep explicit stacks of child iterators: nested generators (`yield from`) pass every
@@ -112,7 +112,7 @@ def _pre_walk_items(
     yield __key__, node
     stack = [iter(iter_children_items(node))]
     while stack:
-        if (item := next(stack[-1], None)) is None:
+        if (item := next(stack[-1], _END)) is _END:
             stack.pop()
         else:
             yield item
@@ -142,7 +142,7 @@ def _post_walk_items(
     stack = [((__key__, node), iter(iter_children_items(node)))]
     while stack:
         item, children = stack[-1]
-        if (child_item := next(children, None)) is None:
+        if (child_item := next(children, _END)) is _END:
             stack.pop()
             yield item
         else:

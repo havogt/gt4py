@@ -147,11 +147,15 @@ eve.trees.register_tree_like(
 )
 
 
-def test_walk_pulls_children_lazily():
+@pytest.mark.parametrize(
+    "walk, n_items",
+    [(eve.trees.pre_walk_values, 2), (eve.trees.pre_walk_items, 2), (eve.trees.post_walk_items, 1)],
+)
+def test_walk_pulls_children_lazily(walk, n_items):
     def children():
         yield LazyTree([])
         raise AssertionError("second child requested")
 
     tree = LazyTree(children())
 
-    assert len(list(itertools.islice(eve.trees.pre_walk_values(tree), 2))) == 2
+    assert len(list(itertools.islice(walk(tree), n_items))) == n_items

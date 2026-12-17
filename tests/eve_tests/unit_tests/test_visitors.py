@@ -205,3 +205,42 @@ def test_uncached_visitor_sees_new_leaf_visitors():
     visitor.visit(["a"])
 
     assert collected == ["a"]
+
+
+def test_disabled_cache_sees_new_leaf_visitors():
+    class Visitor(eve.NodeVisitor):
+        pass
+
+    visitor = Visitor()
+    visitor.visit(["a"])
+
+    Visitor._node_visitor_cache_ = None
+    collected = []
+    visitor.visit_str = collected.append
+    visitor.visit(["a"])
+
+    assert collected == ["a"]
+
+
+def test_tree_like_registered_after_visit_is_traversed():
+    class LateBox:
+        def __init__(self, content):
+            self.content = content
+
+    class Collector(eve.NodeVisitor):
+        def __init__(self):
+            self.collected = []
+
+        def visit_int(self, value):
+            self.collected.append(value)
+
+    Collector().visit([LateBox(1)])
+    eve.trees.register_tree_like(
+        LateBox,
+        iter_values_fn=lambda box: iter([box.content]),
+        iter_items_fn=lambda box: iter([("content", box.content)]),
+    )
+    collector = Collector()
+    collector.visit([LateBox(1)])
+
+    assert collector.collected == [1]
