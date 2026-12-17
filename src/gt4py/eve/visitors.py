@@ -130,8 +130,8 @@ class NodeVisitor:
     _node_visitor_cache_: ClassVar[dict[type, str] | None] = None
 
     #: Per value class, whether `generic_visit` skips visiting values of that class. Only
-    #: used while `_node_visitor_cache_` is, and only for as many tree-like registrations as
-    #: `_skipped_leaf_registrations_`.
+    #: used while `_node_visitor_cache_` is, and only while `trees.registrations_version`
+    #: equals `_skipped_leaf_registrations_`.
     _skipped_leaf_cache_: ClassVar[dict[type, bool]] = {}
     _skipped_leaf_registrations_: ClassVar[int] = 0
 
@@ -140,17 +140,15 @@ class NodeVisitor:
         if "_node_visitor_cache_" not in cls.__dict__:
             cls._node_visitor_cache_ = {}
         cls._skipped_leaf_cache_ = {}
-        cls._skipped_leaf_registrations_ = 0
+        cls._skipped_leaf_registrations_ = -1
 
     def _skipped_leaf_cache(self) -> dict[type, bool] | None:
         cls = self.__class__
         if cls._node_visitor_cache_ is None:
             return None
-        if cls._skipped_leaf_registrations_ != (
-            registrations := len(trees.iter_children_values.registry)
-        ):
+        if cls._skipped_leaf_registrations_ != trees.registrations_version:
             cls._skipped_leaf_cache_.clear()
-            cls._skipped_leaf_registrations_ = registrations
+            cls._skipped_leaf_registrations_ = trees.registrations_version
         return cls._skipped_leaf_cache_
 
     def _skips_leaf(self, value: Any, cache: dict[type, bool] | None) -> bool:

@@ -234,7 +234,10 @@ def test_tree_like_registered_after_visit_is_traversed():
         def visit_int(self, value):
             self.collected.append(value)
 
-    Collector().visit([LateBox(1)])
+    collector = Collector()
+    collector.visit([LateBox(1)])
+    assert collector.collected == []
+
     eve.trees.register_tree_like(
         LateBox,
         iter_values_fn=lambda box: iter([box.content]),
@@ -244,3 +247,49 @@ def test_tree_like_registered_after_visit_is_traversed():
     collector.visit([LateBox(1)])
 
     assert collector.collected == [1]
+
+
+def test_tree_like_registered_again_is_traversed():
+    class Envelope:
+        def __init__(self, content):
+            self.content = content
+
+    class Collector(eve.NodeVisitor):
+        def __init__(self):
+            self.collected = []
+
+        def visit_int(self, value):
+            self.collected.append(value)
+
+    eve.trees.register_tree_like(
+        Envelope, iter_values_fn=lambda _: iter(()), iter_items_fn=lambda _: iter(())
+    )
+    collector = Collector()
+    collector.visit([Envelope(1)])
+    assert collector.collected == []
+
+    eve.trees.register_tree_like(
+        Envelope,
+        iter_values_fn=lambda envelope: iter([envelope.content]),
+        iter_items_fn=lambda envelope: iter([("content", envelope.content)]),
+    )
+    collector = Collector()
+    collector.visit([Envelope(1)])
+    assert collector.collected == [1]
+
+
+def test_subclass_of_uncached_visitor():
+    class Uncached(eve.NodeVisitor):
+        _node_visitor_cache_ = None
+
+    class Sub(Uncached):
+        pass
+
+    for cls in (Uncached, Sub):
+        visitor = cls()
+        visitor.visit(["a"])
+        collected = []
+        visitor.visit_str = collected.append
+        visitor.visit(["a"])
+
+        assert collected == (["a"] if cls is Uncached else [])

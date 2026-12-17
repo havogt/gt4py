@@ -61,15 +61,22 @@ def iter_children_items(node: TreeLike) -> Iterable[tuple[TreeKey, Any]]:
     return node.iter_children_items() if hasattr(node, "iter_children_items") else iter(())
 
 
+#: Incremented by every `register_tree_like` call, so caches of decisions derived from the
+#: registrations can tell when to drop them.
+registrations_version = 0
+
+
 def register_tree_like(
     *types: type[_T],
     iter_values_fn: Callable[[_T], Iterable],
     iter_items_fn: Callable[[_T], Iterable[tuple[TreeKey, Any]]],
 ) -> None:
+    global registrations_version
     for t in types:
         TreeLike.register(t)
         iter_children_values.register(t)(iter_values_fn)
         iter_children_items.register(t)(iter_items_fn)
+    registrations_version += 1
 
     return None
 
