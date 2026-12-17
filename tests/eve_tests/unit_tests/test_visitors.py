@@ -98,3 +98,200 @@ def test_immutable_leaf_types_are_shared():
     assert translated_node == node
     for name, value in node.iter_children_items():
         assert getattr(translated_node, str(name)) is value
+
+
+def test_leaf_visitor_methods_are_dispatched():
+    node = Leaves(
+        string="value",
+        symbol=eve.SymbolName("name"),
+        enum_value=definitions.StrKind.FOO,
+        location=(location := eve.SourceLocation(line=1, column=1, filename="source.py")),
+        locations=eve.SourceLocationGroup(location),
+    )
+
+    class Collector(eve.NodeVisitor):
+        def __init__(self):
+            self.collected = []
+
+        def visit_SymbolName(self, value):
+            self.collected.append(value)
+
+        def visit_StrKind(self, value):
+            self.collected.append(value)
+
+    collector = Collector()
+    collector.visit(node)
+    assert collector.collected == [node.symbol, node.enum_value]
+
+    class Renamer(eve.NodeTranslator):
+        def visit_SymbolName(self, value):
+            return eve.SymbolName("new_name")
+
+    assert Renamer().visit(node).symbol == "new_name"
+
+
+def test_leaves_without_visitor_are_not_dispatched(simple_node_with_collections: eve.Node):
+    class Counter(eve.NodeVisitor):
+        def __init__(self):
+            self.visited = []
+
+        def visit(self, node, **kwargs):
+            self.visited.append(node)
+            return super().visit(node, **kwargs)
+
+        def visit_str(self, value):
+            pass
+
+    counter = Counter()
+    counter.visit(simple_node_with_collections)
+
+    assert all(isinstance(value, (eve.Node, list, set, dict, str)) for value in counter.visited)
+    assert all(value in counter.visited for value in simple_node_with_collections.str_set)
+
+
+class MutableLeaf:
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return isinstance(other, MutableLeaf) and self.value == other.value
+
+
+class NodeWithMutableLeaf(eve.Node):
+    leaf: MutableLeaf
+
+
+def test_mutable_leaves_are_copied():
+    node = NodeWithMutableLeaf(leaf=MutableLeaf([1]))
+
+    translated_node = eve.NodeTranslator().visit(node)
+
+    assert translated_node.leaf == node.leaf
+    assert translated_node.leaf is not node.leaf
+
+
+class Box:
+    def __init__(self, content):
+        self.content = content
+
+
+eve.trees.register_tree_like(
+    Box,
+    iter_values_fn=lambda box: iter([box.content]),
+    iter_items_fn=lambda box: iter([("content", box.content)]),
+)
+
+
+def test_registered_tree_like_values_are_traversed():
+    class Collector(eve.NodeVisitor):
+        def __init__(self):
+            self.collected = []
+
+        def visit_int(self, value):
+            self.collected.append(value)
+
+    collector = Collector()
+    collector.visit([Box(1), Box(Box(2))])
+
+    assert collector.collected == [1, 2]
+
+
+def test_uncached_visitor_sees_new_leaf_visitors():
+    visitor = eve.NodeVisitor()
+    visitor.visit(["a"])
+
+    collected = []
+    visitor.visit_str = collected.append
+    visitor.visit(["a"])
+
+    assert collected == ["a"]
+
+
+def test_disabled_cache_sees_new_leaf_visitors():
+    class Visitor(eve.NodeVisitor):
+        pass
+
+    visitor = Visitor()
+    visitor.visit(["a"])
+
+    Visitor._node_visitor_cache_ = None
+    collected = []
+    visitor.visit_str = collected.append
+    visitor.visit(["a"])
+
+    assert collected == ["a"]
+
+
+def test_tree_like_registered_after_visit_is_traversed():
+    class LateBox:
+        def __init__(self, content):
+            self.content = content
+
+    class Collector(eve.NodeVisitor):
+        def __init__(self):
+            self.collected = []
+
+        def visit_int(self, value):
+            self.collected.append(value)
+
+    collector = Collector()
+    collector.visit([LateBox(1)])
+    assert collector.collected == []
+
+    eve.trees.register_tree_like(
+        LateBox,
+        iter_values_fn=lambda box: iter([box.content]),
+        iter_items_fn=lambda box: iter([("content", box.content)]),
+    )
+    collector = Collector()
+    collector.visit([LateBox(1)])
+
+    assert collector.collected == [1]
+
+
+def test_tree_like_registered_again_is_traversed():
+    class Envelope:
+        def __init__(self, content):
+            self.content = content
+
+    class Collector(eve.NodeVisitor):
+        def __init__(self):
+            self.collected = []
+
+        def visit_int(self, value):
+            self.collected.append(value)
+
+    eve.trees.register_tree_like(
+        Envelope,
+        iter_values_fn=eve.trees.iter_children_values.dispatch(str),
+        iter_items_fn=eve.trees.iter_children_items.dispatch(str),
+    )
+    collector = Collector()
+    collector.visit([Envelope(1)])
+    assert collector.collected == []
+
+    eve.trees.register_tree_like(
+        Envelope,
+        iter_values_fn=lambda envelope: iter([envelope.content]),
+        iter_items_fn=lambda envelope: iter([("content", envelope.content)]),
+    )
+    collector = Collector()
+    collector.visit([Envelope(1)])
+    assert collector.collected == [1]
+
+
+def test_subclass_of_uncached_visitor():
+    class Uncached(eve.NodeVisitor):
+        _node_visitor_cache_ = None
+
+    class Sub(Uncached):
+        pass
+
+    for cls in (Uncached, Sub):
+        visitor = cls()
+        visitor.visit(["a"])
+        collected = []
+        visitor.visit_str = collected.append
+        visitor.visit(["a"])
+
+        assert collected == (["a"] if cls is Uncached else [])
