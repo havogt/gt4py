@@ -98,3 +98,33 @@ def test_immutable_leaf_types_are_shared():
     assert translated_node == node
     for name, value in node.iter_children_items():
         assert getattr(translated_node, str(name)) is value
+
+
+def test_leaf_visitor_methods_are_dispatched():
+    node = Leaves(
+        string="value",
+        symbol=eve.SymbolName("name"),
+        enum_value=definitions.StrKind.FOO,
+        location=(location := eve.SourceLocation(line=1, column=1, filename="source.py")),
+        locations=eve.SourceLocationGroup(location),
+    )
+
+    class Collector(eve.NodeVisitor):
+        def __init__(self):
+            self.collected = []
+
+        def visit_SymbolName(self, value):
+            self.collected.append(value)
+
+        def visit_StrKind(self, value):
+            self.collected.append(value)
+
+    collector = Collector()
+    collector.visit(node)
+    assert collector.collected == [node.symbol, node.enum_value]
+
+    class Renamer(eve.NodeTranslator):
+        def visit_SymbolName(self, value):
+            return eve.SymbolName("new_name")
+
+    assert Renamer().visit(node).symbol == "new_name"
