@@ -143,7 +143,7 @@ def test_simplify(testee, expected):
     before = str(testee)
     actual = Simplify.apply(testee)
     assert actual == expected
-    assert Simplify.apply(actual) is actual
+    assert Simplify.apply(actual) == actual
     assert str(testee) == before
 
 

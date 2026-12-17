@@ -13,6 +13,9 @@ from gt4py.eve import concepts
 from gt4py.next.iterator import ir as itir
 
 
+_LEAF_NODES = (itir.Sym, itir.SymRef, itir.Literal, itir.OffsetLiteral, itir.AxisLiteral)
+
+
 class ReuseUnchangedTranslator(eve.NodeTranslator):
     """
     `NodeTranslator` that returns a node itself, not a copy, if none of its children changed.
@@ -22,15 +25,17 @@ class ReuseUnchangedTranslator(eve.NodeTranslator):
     """
 
     def generic_visit(self, node: concepts.RootNode, **kwargs: Any) -> Any:
+        if isinstance(node, _LEAF_NODES):
+            return node
         if isinstance(node, itir.Node):
             changed = False
             children: dict[str, Any] = {}
-            for name, child in node.iter_children_items():
-                new_child = child
+            for name in node.__datamodel_fields__.keys():
+                new_child = child = getattr(node, name)
                 if isinstance(child, (itir.Node, list)):
                     new_child = self.visit(child, **kwargs)
                     changed |= new_child is not child
-                children[str(name)] = new_child
+                children[name] = new_child
             if not changed:
                 return node
             new_node = node.__class__(**children)

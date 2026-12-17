@@ -45,6 +45,8 @@ class _Occurrences:
         # The nodes are stored to keep them alive, otherwise their `id` could be reused.
         self._param_counts: dict[int, tuple[itir.Lambda, tuple[int, ...]]] = {}
         self._free_names: dict[int, tuple[itir.Node, frozenset[str]]] = {}
+        #: whether the visited nodes contain a lambda call or branch that `Simplify` removes
+        self.is_reducible = False
 
     def param_counts(self, node: itir.Lambda) -> tuple[int, ...]:
         if id(node) not in self._param_counts:
@@ -64,10 +66,13 @@ class _Occurrences:
         elif isinstance(node, itir.FunCall):
             if isinstance(node.fun, itir.Lambda):
                 param_counts = self._visit_lambda(node.fun, counts)
+                self.is_reducible |= not node.args
                 for arg, count in zip(node.args, param_counts, strict=True):
+                    self.is_reducible |= count <= 1 or isinstance(arg, _DUPLICABLE_NODES)
                     if count > 0:
                         self._visit_arg(arg, counts)
             elif _is_if(node) and (branch := _taken_branch(node, node.args[0])) is not None:
+                self.is_reducible = True
                 self.visit(branch, counts)
             else:
                 self.visit(node.fun, counts)
@@ -171,14 +176,17 @@ class Simplify(reuse_unchanged.ReuseUnchangedTranslator):
     @classmethod
     def apply(cls, node: _T) -> _T:
         # Removing a branch can reduce the number of references to a parameter after it was visited,
-        # so repeat until nothing changes. All types are finite, therefore inlining terminates.
+        # so repeat until there is nothing left to inline. All types are finite, therefore this
+        # terminates.
+        occurrences = _Occurrences()
+        occurrences.visit(node, {})
         while True:
-            instance = cls()
-            instance._occurrences.visit(node, {})
-            new_node = instance.visit(node, env=_EMPTY_ENV)
+            new_node = cls(_occurrences=occurrences).visit(node, env=_EMPTY_ENV)
             new_node = constant_folding.UndoCanonicalizeMinus().visit(new_node)
-            if new_node == node:
-                return node
+            occurrences = _Occurrences()
+            occurrences.visit(new_node, {})
+            if not occurrences.is_reducible:
+                return new_node
             node = new_node
 
     def visit_Expr(self, node: itir.Expr, *, env: _Env) -> itir.Expr:
