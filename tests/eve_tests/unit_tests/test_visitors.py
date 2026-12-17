@@ -176,7 +176,9 @@ class Box:
 
 
 eve.trees.register_tree_like(
-    Box, iter_values_fn=lambda box: iter([box.content]), iter_items_fn=lambda box: iter([("content", box.content)])
+    Box,
+    iter_values_fn=lambda box: iter([box.content]),
+    iter_items_fn=lambda box: iter([("content", box.content)]),
 )
 
 
