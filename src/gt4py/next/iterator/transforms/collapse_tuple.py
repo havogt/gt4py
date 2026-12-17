@@ -27,6 +27,7 @@ from gt4py.next.iterator.transforms import (
     fixed_point_transformation,
     inline_lambdas,
     inline_lifts,
+    reuse_unchanged,
     symbol_ref_utils,
 )
 from gt4py.next.iterator.type_system import (
@@ -116,7 +117,9 @@ def _flattened_as_fieldop_param_el_name(param: str, idx: int) -> str:
 #  should revisit the pattern here and try to find a more general mechanism.
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CollapseTuple(
-    fixed_point_transformation.CombinedFixedPointTransform, eve.PreserveLocationVisitor
+    fixed_point_transformation.CombinedFixedPointTransform,
+    reuse_unchanged.ReuseUnchangedTranslator,
+    eve.PreserveLocationVisitor,
 ):
     """
     Simplifies `make_tuple`, `tuple_get` calls.
