@@ -71,3 +71,32 @@ def test_constant_exposed_by_inlining_lambda_args(uids: utils.IDGeneratorPool):
         program_factory(testee), offset_provider_type={}, uids=uids
     )
     assert actual == program_factory(im.ref("inp1"))
+
+
+def test_constant_exposed_by_collapse_tuple(uids: utils.IDGeneratorPool):
+    testee = im.let("tmp", im.op_as_fieldop("plus")("inp1", "inp2"))(
+        im.if_(
+            im.tuple_get(0, im.make_tuple(True, False)),
+            "inp1",
+            im.op_as_fieldop("plus")("tmp", "tmp"),
+        )
+    )
+    actual = dead_code_elimination.dead_code_elimination(
+        program_factory(testee), offset_provider_type={}, uids=uids
+    )
+    assert actual == program_factory(im.ref("inp1"))
+
+
+def test_idempotent(uids: utils.IDGeneratorPool):
+    # the unused tuple element is only removed by `CollapseTuple`, the let it leaves by `Simplify`
+    testee = im.let("t", im.make_tuple(im.op_as_fieldop("plus")("inp1", "inp2"), "inp2"))(
+        im.let("f", im.lambda_("x")(im.op_as_fieldop("minus")("x", im.tuple_get(1, "t"))))(
+            im.op_as_fieldop("plus")(im.call("f")("inp1"), im.call("f")(im.tuple_get(1, "t")))
+        )
+    )
+    once = dead_code_elimination.dead_code_elimination(
+        program_factory(testee), offset_provider_type={}, uids=uids
+    )
+    twice = dead_code_elimination.dead_code_elimination(once, offset_provider_type={}, uids=uids)
+    assert "make_tuple" not in str(once) and "inp1 + inp2" not in str(once)
+    assert twice == once
