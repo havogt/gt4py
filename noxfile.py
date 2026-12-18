@@ -47,24 +47,32 @@ nox.options.sessions = [
     "test_cartesian-3.13(dace, cpu)",
     "test_cartesian-3.14(internal, cpu)",
     "test_cartesian-3.14(dace, cpu)",
+    "test_cartesian-3.15(internal, cpu)",
+    "test_cartesian-3.15(dace, cpu)",
     "test_core-3.12(cpu)",
     "test_core-3.13(cpu)",
     "test_core-3.14(cpu)",
+    "test_core-3.15(cpu)",
     "test_eve-3.12",
     "test_eve-3.13",
     "test_eve-3.14",
+    "test_eve-3.15",
     "test_next-3.12(internal, cpu, nomesh)",
     "test_next-3.12(dace, cpu, nomesh)",
     "test_next-3.13(internal, cpu, nomesh)",
     "test_next-3.13(dace, cpu, nomesh)",
     "test_next-3.14(internal, cpu, nomesh)",
     "test_next-3.14(dace, cpu, nomesh)",
+    "test_next-3.15(internal, cpu, nomesh)",
+    "test_next-3.15(dace, cpu, nomesh)",
     "test_package-3.12",
     "test_package-3.13",
     "test_package-3.14",
+    "test_package-3.15",
     "test_storage-3.12(cpu)",
     "test_storage-3.13(cpu)",
     "test_storage-3.14(cpu)",
+    "test_storage-3.15(cpu)",
 ]
 
 REPO_ROOT: Final = pathlib.Path(__file__).parent.resolve().absolute()
@@ -478,7 +486,7 @@ def test_typing_exports(session: nox.Session) -> None:
     # Pass the config explicitly: with no '--config-file', mypy discovers one by
     # walking up from the plugin's temporary execution directory and reaches the
     # project's own '[tool.mypy]' table, which pins 'python_version' to the supported
-    # floor and would collapse this session's 3.13/3.14 runs into the 3.12 one. See
+    # floor and would collapse this session's 3.13-3.15 runs into the 3.12 one. See
     # the comments in 'typing_tests/mypy.ini'.
     session.run(
         "pytest",

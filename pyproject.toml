@@ -21,7 +21,8 @@ docs = [
   'esbonio>=0.16.0',
   'furo>=2025.12.19',
   'jupytext>=1.14',
-  'matplotlib>=3.9.0',
+  'matplotlib>=3.9.0 ; python_version < "3.15"',
+  'matplotlib>=3.11.2 ; python_version >= "3.15"',  # first version with pre-built wheel for Python 3.15
   'myst-nb>=1.4.0',
   'myst-parser>=5.2.0',
   'pygments>=2.7.3',
@@ -44,14 +45,21 @@ profiling = [
   'nvtx>=0.2.14',
   'viztracer>=1.1.1'
 ]
-scripts = ["pyyaml>=6.0.1", "typer>=0.16.0", "packaging"]
+scripts = [
+  'pyyaml>=6.0.1 ; python_version < "3.15"',
+  'pyyaml>=6.0.4 ; python_version >= "3.15"',  # first version with pre-built wheel for Python 3.15
+  "typer>=0.16.0",
+  "packaging"
+]
 test = [
   'array-api-strict>=2.5',  # first version whose arrays can be pickled (and deep-copied)
-  'black>=25.11',
+  'black>=25.11 ; python_version < "3.15"',
+  'black>=26.5.0 ; python_version >= "3.15"',  # first version with a Python 3.15 target
   'clang-format>=18.1',
   'factory-boy>=3.3.3',
   'hypothesis>=6.0.0',
-  'nbmake>=1.4.6',
+  'nbmake>=1.4.6 ; python_version < "3.15"',
+  'nbmake>=1.5.5 ; python_version >= "3.15"',  # first version allowing an 'nbclient' importable on Python 3.15
   'nox>=2025.02.09',
   'pytest>=8.0.1, <9.2.0',  # TODO(romanc): check why cartesian tests fail with `pytest==9.2.0`
   'pytest-benchmark>=5.3.1',
@@ -89,6 +97,7 @@ classifiers = [
   'Programming Language :: Python :: 3.12',
   'Programming Language :: Python :: 3.13',
   'Programming Language :: Python :: 3.14',
+  'Programming Language :: Python :: 3.15',
   'Programming Language :: Python :: Implementation :: CPython',
   'Topic :: Scientific/Engineering :: Atmospheric Science',
   'Topic :: Scientific/Engineering :: Mathematics',
@@ -101,7 +110,8 @@ dependencies = [
   'cached-property>=1.5.1',
   'click>=8.0.0',
   'cmake>=3.22',
-  'cytoolz>=1.0.1',
+  'cytoolz>=1.0.1 ; python_version < "3.15"',
+  'cytoolz>=1.2.0 ; python_version >= "3.15"',  # first version with pre-built wheel for Python 3.15
   'dace==2.0.0b2',
   'deepdiff>=8.1.0',
   'devtools>=0.6',
@@ -111,21 +121,25 @@ dependencies = [
   'frozendict>=2.3',
   'gridtools-cpp>=2.4.0,==2.*',
   'jinja2>=3.0.0',
-  'lark>=1.1.2',
+  'lark>=1.1.2 ; python_version < "3.15"',
+  'lark>=1.1.3 ; python_version >= "3.15"',  # first version not importing the removed 'sre_parse' on Python 3.15
   'mako>=1.3',
   'nanobind>=2.0.0',
   'ninja>=1.11',
   'numpy>=2.1.0 ; python_version < "3.14"',  # first version whose `from_dlpack` takes `device` and `copy`
-  'numpy>=2.3.2 ; python_version >= "3.14"',  # first version with pre-built wheel for Python 3.14
+  'numpy>=2.3.2 ; python_version == "3.14"',  # first version with pre-built wheel for Python 3.14
+  'numpy>=2.5.2 ; python_version >= "3.15"',  # first version with pre-built wheel for Python 3.15
   'ordered-set>=4.1.0',
   'packaging>=24.2',
   'pybind11>=3.0.3',
   'setuptools>=77.0.3',
   'tabulate>=0.8.10',
   'toolz>=0.12.1',
-  'typing-extensions>=4.12.0',
+  'typing-extensions>=4.12.0 ; python_version < "3.15"',
+  'typing-extensions>=4.16.0 ; python_version >= "3.15"',  # first version whose '__all__' names only defined objects on Python 3.15
   'versioningit>=3.1.1',
-  'xxhash>=3.5.0'
+  'xxhash>=3.5.0 ; python_version < "3.15"',
+  'xxhash>=3.5.1 ; python_version >= "3.15"'  # first version with pre-built wheel for Python 3.15
 ]
 description = 'Python library for generating high-performance implementations of stencil kernels for weather and climate modeling from a domain-specific language (DSL)'
 dynamic = ['version']
@@ -146,22 +160,31 @@ readme = 'README.md'
 # 3.13.10, 3.14.1 excluded due to bugs breaking dataclasses for Networkx
 # - https://github.com/networkx/networkx/issues/8362
 # - https://github.com/python/cpython/issues/142214
-requires-python = '>=3.12, <3.15, !=3.13.10, !=3.14.1'
+requires-python = '>=3.12, <3.16, !=3.13.10, !=3.14.1'
 
 [project.optional-dependencies]
-cartesian = ['black>=25.11', 'clang-format>=18.1', 'gt4py[jax,standard,testing]']
+cartesian = [
+  'black>=25.11 ; python_version < "3.15"',
+  'black>=26.5.0 ; python_version >= "3.15"',  # first version with a Python 3.15 target
+  'clang-format>=18.1',
+  'gt4py[jax,standard,testing]'
+]
 cuda12 = ['cupy-cuda12x>=12.0']
 cuda13 = ['cupy-cuda13x>=14.0']
 jax = [
   'jax>=0.7.0 ; python_version < "3.14"',  # first version with jax.experimental.layout.{Format,Layout} API
-  'jax>=0.9.1 ; python_version >= "3.14"'  # first version with pre-built wheel for Python 3.14
+  'jax>=0.9.1 ; python_version == "3.14"',  # first version with pre-built wheel for Python 3.14
+  'jax>=0.11.1 ; python_version >= "3.15"'  # first version with pre-built wheel for Python 3.15
 ]
 jax-cuda12 = ['jax[cuda12-local]>=0.7.0', 'gt4py[cuda12]']
 jax-cuda13 = ['jax[cuda13-local]>=0.7.0', 'gt4py[cuda13]']
 next = ['gt4py[jax,standard,testing]']
 rocm6 = ['cupy>=13.4.1,<14.0']
 rocm7 = ['cupy-rocm-7-0>=14.0']
-standard = ['scipy>=1.16.1']
+standard = [
+  'scipy>=1.16.1 ; python_version < "3.15"',
+  'scipy>=1.18.1 ; python_version >= "3.15"'  # first version with pre-built wheel for Python 3.15
+]
 testing = ['hypothesis>=6.93', 'pytest>=7.0']
 torch = ['torch>=2.15']
 
