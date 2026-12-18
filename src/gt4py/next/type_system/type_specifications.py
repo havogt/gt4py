@@ -9,13 +9,19 @@
 from __future__ import annotations
 
 import typing
-from typing import Final, Iterator, Optional, Sequence, TypeVar
+from typing import Any, Final, Iterator, Optional, Self, Sequence, TypeVar
 
 from gt4py.eve import datamodels as eve_datamodels, type_definitions as eve_types
 from gt4py.next import common
 
 
-class TypeSpec(eve_datamodels.DataModel, kw_only=False, frozen=True): ...  # type: ignore[call-arg]
+class TypeSpec(eve_datamodels.DataModel, kw_only=False, frozen=True):  # type: ignore[call-arg]
+    # Instances are never mutated.
+    def __copy__(self) -> Self:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        return self
 
 
 class DataType(TypeSpec):
