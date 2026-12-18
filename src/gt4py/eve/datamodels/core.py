@@ -510,7 +510,11 @@ else:
 
             if cls_params is not None and cls_params.frozen and not datamodel_kwargs["frozen"]:
                 raise TypeError("Subclasses of a frozen DataModel cannot be unfrozen.")
-            if cls_params is not None and cls_params.skip_copy and not datamodel_kwargs["skip_copy"]:
+            if (
+                cls_params is not None
+                and cls_params.skip_copy
+                and not datamodel_kwargs["skip_copy"]
+            ):
                 raise TypeError("Subclasses of a DataModel skipping copies cannot copy.")
 
             _make_datamodel(
@@ -1412,8 +1416,8 @@ def _make_datamodel(
         new_cls.__auto_init__ = new_cls.__attrs_init__
 
     if skip_copy:
-        new_cls.__copy__ = _return_self  # type: ignore[attr-defined]  # adding new attribute
-        new_cls.__deepcopy__ = _return_self  # type: ignore[attr-defined]  # adding new attribute
+        new_cls.__copy__ = _return_self
+        new_cls.__deepcopy__ = _return_self
 
     new_cls.__pretty__ = _make_devtools_pretty()
     setattr(
