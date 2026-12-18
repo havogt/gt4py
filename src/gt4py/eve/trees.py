@@ -13,8 +13,8 @@ from __future__ import annotations
 import abc
 import collections.abc
 import functools
-from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, Optional, TypeVar, Union
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Final, Optional, TypeVar, Union
 
 from typing_extensions import Protocol
 
@@ -61,15 +61,22 @@ def iter_children_items(node: TreeLike) -> Iterable[tuple[TreeKey, Any]]:
     return node.iter_children_items() if hasattr(node, "iter_children_items") else iter(())
 
 
+#: Incremented by every `register_tree_like` call, so caches of decisions derived from the
+#: registrations can tell when to drop them.
+registrations_version = 0
+
+
 def register_tree_like(
     *types: type[_T],
     iter_values_fn: Callable[[_T], Iterable],
     iter_items_fn: Callable[[_T], Iterable[tuple[TreeKey, Any]]],
 ) -> None:
+    global registrations_version
     for t in types:
         TreeLike.register(t)
         iter_children_values.register(t)(iter_values_fn)
         iter_children_items.register(t)(iter_items_fn)
+    registrations_version += 1
 
     return None
 
@@ -98,20 +105,37 @@ class TraversalOrder(Enum):
     BFS_ORDER = "bfs"
 
 
+_END: Final[Any] = object()
+
+
+# The walks keep explicit stacks of child iterators: nested generators (`yield from`) pass every
+# item through each level, which makes a walk quadratic in the depth of the tree.
+
+
 def _pre_walk_items(
     node: TreeLike, *, __key__: Optional[TreeKey] = None
 ) -> Iterable[tuple[Optional[TreeKey], Any]]:
     """Create a pre-order tree traversal iterator of (key, value) pairs."""
     yield __key__, node
-    for key, child in iter_children_items(node):
-        yield from _pre_walk_items(child, __key__=key)
+    stack = [iter(iter_children_items(node))]
+    while stack:
+        if (item := next(stack[-1], _END)) is _END:
+            stack.pop()
+        else:
+            yield item
+            stack.append(iter(iter_children_items(item[1])))
 
 
 def _pre_walk_values(node: TreeLike) -> Iterable:
     """Create a pre-order tree traversal iterator of values."""
     yield node
-    for child in iter_children_values(node):
-        yield from _pre_walk_values(child)
+    stack = [iter(iter_children_values(node))]
+    while stack:
+        if (child := next(stack[-1], _END)) is _END:
+            stack.pop()
+        else:
+            yield child
+            stack.append(iter(iter_children_values(child)))
 
 
 pre_walk_items = utils.as_xiter(_pre_walk_items)
@@ -122,17 +146,33 @@ def _post_walk_items(
     node: TreeLike, *, __key__: Optional[TreeKey] = None
 ) -> Iterable[tuple[Optional[TreeKey], Any]]:
     """Create a post-order tree traversal iterator of (key, value) pairs."""
-    for key, child in iter_children_items(node):
-        yield from _post_walk_items(child, __key__=key)
-    yield __key__, node
+    stack = [((__key__, node), iter(iter_children_items(node)))]
+    while stack:
+        item, children = stack[-1]
+        if (child_item := next(children, _END)) is _END:
+            stack.pop()
+            yield item
+        else:
+            stack.append((child_item, iter(iter_children_items(child_item[1]))))
 
 
 def _post_walk_values(node: TreeLike) -> Iterable:
     """Create a post-order tree traversal iterator of values."""
-    if (iter_children_values := getattr(node, "iter_children_values", None)) is not None:
-        for child in iter_children_values():
-            yield from _post_walk_values(child)
-    yield node
+
+    # Like `_bfs_walk_values`, this walk only descends into objects with an
+    # `iter_children_values` method, i.e. not into lists or dicts.
+    def children(node: Any) -> Iterator:
+        iter_children_values = getattr(node, "iter_children_values", None)
+        return iter(()) if iter_children_values is None else iter(iter_children_values())
+
+    stack = [(node, children(node))]
+    while stack:
+        node, node_children = stack[-1]
+        if (child := next(node_children, _END)) is _END:
+            stack.pop()
+            yield node
+        else:
+            stack.append((child, children(child)))
 
 
 post_walk_items = utils.as_xiter(_post_walk_items)
