@@ -247,6 +247,7 @@ _EQ_DEFAULT: Final = True
 _ORDER_DEFAULT: Final = False
 _UNSAFE_HASH_DEFAULT: Final = False
 _FROZEN_DEFAULT: Final = False
+_SKIP_COPY_DEFAULT: Final = False
 _MATCH_ARGS_DEFAULT: Final = True
 _KW_ONLY_DEFAULT: Final = False
 _SLOTS_DEFAULT: Final = False
@@ -259,6 +260,7 @@ DEFAULT_OPTIONS: Final[utils.FrozenNamespace] = utils.FrozenNamespace(
     order=_ORDER_DEFAULT,
     unsafe_hash=_UNSAFE_HASH_DEFAULT,
     frozen=_FROZEN_DEFAULT,
+    skip_copy=_SKIP_COPY_DEFAULT,
     match_args=_MATCH_ARGS_DEFAULT,
     kw_only=_KW_ONLY_DEFAULT,
     slots=_SLOTS_DEFAULT,
@@ -278,6 +280,7 @@ def datamodel(
     order: bool = _ORDER_DEFAULT,
     unsafe_hash: bool = _UNSAFE_HASH_DEFAULT,
     frozen: bool | Literal["strict"] = _FROZEN_DEFAULT,
+    skip_copy: bool = _SKIP_COPY_DEFAULT,
     match_args: bool = _MATCH_ARGS_DEFAULT,
     kw_only: bool = _KW_ONLY_DEFAULT,
     slots: bool = _SLOTS_DEFAULT,
@@ -297,6 +300,7 @@ def datamodel(  # redefinition of unused symbol
     order: bool = _ORDER_DEFAULT,
     unsafe_hash: bool = _UNSAFE_HASH_DEFAULT,
     frozen: bool | Literal["strict"] = _FROZEN_DEFAULT,
+    skip_copy: bool = _SKIP_COPY_DEFAULT,
     match_args: bool = _MATCH_ARGS_DEFAULT,
     kw_only: bool = _KW_ONLY_DEFAULT,
     slots: bool = _SLOTS_DEFAULT,
@@ -316,6 +320,7 @@ def datamodel(  # redefinition of unused symbol
     order: bool = _ORDER_DEFAULT,
     unsafe_hash: bool = _UNSAFE_HASH_DEFAULT,
     frozen: bool | Literal["strict"] = _FROZEN_DEFAULT,
+    skip_copy: bool = _SKIP_COPY_DEFAULT,
     match_args: bool = _MATCH_ARGS_DEFAULT,
     kw_only: bool = _KW_ONLY_DEFAULT,
     slots: bool = _SLOTS_DEFAULT,
@@ -356,6 +361,9 @@ def datamodel(  # redefinition of unused symbol
             The special value ``"strict"`` additionally requires every field annotation
             to stand for strictly immutable values (other ``frozen="strict"`` datamodels
             or types defining a custom ``__hash__``), raising ``EveTypeError`` otherwise.
+        skip_copy: If ``True`` (default is ``False``), ``copy.copy()`` and ``copy.deepcopy()``
+            return the instance itself. Only valid together with ``frozen``, and only correct
+            if the values of the fields are not mutated either.
         match_args: If ``True`` (default) and ``__match_args__`` is not already defined in the class,
             set ``__match_args__`` on the class to support PEP 634 (Structural Pattern Matching).
             It is a tuple of all positional-only ``__init__`` parameter names.
@@ -378,6 +386,7 @@ def datamodel(  # redefinition of unused symbol
         "order": order,
         "unsafe_hash": unsafe_hash,
         "frozen": frozen,
+        "skip_copy": skip_copy,
         "match_args": match_args,
         "kw_only": kw_only,
         "slots": slots,
@@ -406,6 +415,7 @@ class _DataModelDecoratorTP(Protocol[_T]):
         eq: bool = _EQ_DEFAULT,
         order: bool = _ORDER_DEFAULT,
         unsafe_hash: bool = _UNSAFE_HASH_DEFAULT,
+        skip_copy: bool = _SKIP_COPY_DEFAULT,
         match_args: bool = _MATCH_ARGS_DEFAULT,
         kw_only: bool = _KW_ONLY_DEFAULT,
         slots: bool = _SLOTS_DEFAULT,
@@ -459,6 +469,7 @@ else:
             order: bool | Literal["inherited"] | None = "inherited",
             unsafe_hash: bool | Literal["inherited"] | None = "inherited",
             frozen: bool | Literal["strict", "inherited"] = "inherited",
+            skip_copy: bool | Literal["inherited"] = "inherited",
             match_args: bool | Literal["inherited"] = "inherited",
             kw_only: bool | Literal["inherited"] = "inherited",
             coerce: bool | Literal["inherited"] = "inherited",
@@ -485,6 +496,7 @@ else:
                 ("order", _ORDER_DEFAULT),
                 ("unsafe_hash", _UNSAFE_HASH_DEFAULT),
                 ("frozen", _FROZEN_DEFAULT),
+                ("skip_copy", _SKIP_COPY_DEFAULT),
                 ("match_args", _MATCH_ARGS_DEFAULT),
                 ("kw_only", _KW_ONLY_DEFAULT),
                 ("coerce", _COERCE_DEFAULT),
@@ -498,6 +510,8 @@ else:
 
             if cls_params is not None and cls_params.frozen and not datamodel_kwargs["frozen"]:
                 raise TypeError("Subclasses of a frozen DataModel cannot be unfrozen.")
+            if cls_params is not None and cls_params.skip_copy and not datamodel_kwargs["skip_copy"]:
+                raise TypeError("Subclasses of a DataModel skipping copies cannot copy.")
 
             _make_datamodel(
                 cls, slots=False, generic=generic, **datamodel_kwargs, _stacklevel_offset=1
@@ -1180,6 +1194,10 @@ def _is_strictly_immutable_type(
     return False
 
 
+def _return_self(self: _T, memo: Optional[dict[int, Any]] = None) -> _T:
+    return self
+
+
 def _make_datamodel(
     cls: type[_T],
     *,
@@ -1188,6 +1206,7 @@ def _make_datamodel(
     order: bool,
     unsafe_hash: bool,
     frozen: bool | Literal["strict"],
+    skip_copy: bool,
     match_args: bool,
     kw_only: bool,
     slots: bool,
@@ -1210,6 +1229,8 @@ def _make_datamodel(
     annotations_with_extras = xtyping.get_partial_type_hints(cls, include_extras=True)
 
     frozen, strict_frozen = (True, True) if frozen == "strict" else (frozen, False)
+    if skip_copy and not frozen:
+        raise TypeError(f"'{cls.__name__}' cannot skip copies without being frozen.")
 
     # Create attrib definitions with automatic type validators and converters
     # for the annotated fields. The keys in the original annotations are used for
@@ -1390,6 +1411,10 @@ def _make_datamodel(
         assert "__auto_init__" not in cls.__dict__
         new_cls.__auto_init__ = new_cls.__attrs_init__
 
+    if skip_copy:
+        new_cls.__copy__ = _return_self  # type: ignore[attr-defined]  # adding new attribute
+        new_cls.__deepcopy__ = _return_self  # type: ignore[attr-defined]  # adding new attribute
+
     new_cls.__pretty__ = _make_devtools_pretty()
     setattr(
         new_cls,
@@ -1401,6 +1426,7 @@ def _make_datamodel(
             unsafe_hash=unsafe_hash,
             frozen=frozen,
             strict_frozen=strict_frozen,
+            skip_copy=skip_copy,
             match_args=match_args,
             kw_only=kw_only,
             slots=slots,

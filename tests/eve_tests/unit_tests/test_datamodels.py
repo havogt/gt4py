@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import enum
 import numbers
 import sys
@@ -1122,6 +1123,49 @@ class TestDatamodelOptions:
             @datamodels.datamodel(frozen="strict")
             class Outer:
                 inner: PlainFrozenInner
+
+    @pytest.mark.parametrize("frozen", [True, "strict"])
+    def test_skip_copy(self, frozen):
+        @datamodels.datamodel(frozen=frozen, skip_copy=True)
+        class Model:
+            value: int
+
+        model = Model(value=1)
+        assert copy.copy(model) is model
+        assert copy.deepcopy(model) is model
+        assert copy.deepcopy([model])[0] is model
+
+    def test_copy_by_default(self):
+        @datamodels.datamodel(frozen=True)
+        class Model:
+            value: int
+
+        model = Model(value=1)
+        assert copy.copy(model) is not model
+        assert copy.deepcopy(model) is not model
+
+    def test_skip_copy_requires_frozen(self):
+        with pytest.raises(TypeError, match="frozen"):
+
+            @datamodels.datamodel(skip_copy=True)
+            class Model:
+                value: int
+
+    def test_skip_copy_is_inherited(self):
+        class Base(datamodels.DataModel, frozen=True, skip_copy=True):
+            value: int
+
+        class Derived(Base):
+            other: int
+
+        derived = Derived(value=1, other=2)
+        assert Derived.__datamodel_params__.skip_copy is True
+        assert copy.deepcopy(derived) is derived
+
+        with pytest.raises(TypeError, match="skipping copies"):
+
+            class Copied(Base, skip_copy=False):
+                other: int
 
     def test_strict_frozen_rejects_union_wrapped_unhashable_fields(self):
         # A union member must satisfy the same rules as a bare annotation, otherwise
