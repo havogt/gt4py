@@ -6,19 +6,15 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
-import dataclasses
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Literal, Optional, cast, overload
 
 import gt4py.eve as eve
 from gt4py.next.iterator import ir as itir
 
 
-@dataclasses.dataclass
-class CountSymbolRefs(eve.PreserveLocationVisitor, eve.NodeVisitor):
-    ref_counts: Counter[itir.SymRef] = dataclasses.field(default_factory=Counter)
-
+class CountSymbolRefs:
     @overload
     @classmethod
     def apply(
@@ -69,35 +65,81 @@ class CountSymbolRefs(eve.PreserveLocationVisitor, eve.NodeVisitor):
             >>> CountSymbolRefs.apply(expr, as_ref=True)
             Counter({SymRef(id=SymbolRef('x')): 2, SymRef(id=SymbolRef('y')): 2, SymRef(id=SymbolRef('z')): 1})
         """
-        if ignore_builtins:
-            inactive_refs = {str(n.id) for n in itir.Program._NODE_SYMBOLS_}
-        else:
-            inactive_refs = set()
-
-        obj = cls()
-        obj.visit(node, inactive_refs=inactive_refs)
+        refs: dict[str, itir.SymRef] = {}  # first reference to each symbol
+        counts: dict[str, int] = {}
+        # Every inlined lambda call counts the references in its body, so this is a plain recursive
+        # function instead of a visitor, which is several times slower.
+        _count_refs(node, _BUILTIN_NAMES if ignore_builtins else frozenset(), (), refs, counts)
 
         if symbol_names:
-            ref_counts = Counter({k: v for k, v in obj.ref_counts.items() if k.id in symbol_names})
-        else:
-            ref_counts = obj.ref_counts
+            symbol_names = set(symbol_names)
+            counts = {k: v for k, v in counts.items() if k in symbol_names}
 
         result: Counter[str] | Counter[itir.SymRef]
         if as_ref:
-            result = ref_counts
+            result = Counter({refs[k]: v for k, v in counts.items()})
         else:
-            result = Counter({str(k.id): v for k, v in ref_counts.items()})
+            result = Counter({str(k): v for k, v in counts.items()})
 
         return result
 
-    def visit_SymRef(self, node: itir.SymRef, *, inactive_refs: set[str]):
-        if node.id not in inactive_refs:
-            self.ref_counts[node] += 1
 
-    def visit_Lambda(self, node: itir.Lambda, *, inactive_refs: set[str]):
-        inactive_refs = inactive_refs | {param.id for param in node.params}
+_BUILTIN_NAMES = frozenset(str(n.id) for n in itir.Program._NODE_SYMBOLS_)
 
-        self.generic_visit(node, inactive_refs=inactive_refs)
+
+def _count_refs(
+    node: object,
+    builtin_names: frozenset[str],
+    bound_names: Collection[str],
+    refs: dict[str, itir.SymRef],
+    counts: dict[str, int],
+) -> None:
+    if isinstance(node, itir.SymRef):
+        name = node.id
+        if name not in builtin_names and name not in bound_names:
+            refs.setdefault(name, node)
+            counts[name] = counts.get(name, 0) + 1
+    elif isinstance(node, itir.FunCall):
+        _count_refs(node.fun, builtin_names, bound_names, refs, counts)
+        for arg in node.args:
+            _count_refs(arg, builtin_names, bound_names, refs, counts)
+    elif isinstance(node, itir.Lambda):
+        bound_names = {*bound_names, *(param.id for param in node.params)}
+        _count_refs(node.expr, builtin_names, bound_names, refs, counts)
+    elif isinstance(node, itir.Node):
+        if not isinstance(node, (itir.Literal, itir.OffsetLiteral, itir.AxisLiteral, itir.Sym)):
+            for child in node.iter_children_values():
+                _count_refs(child, builtin_names, bound_names, refs, counts)
+    elif isinstance(node, Iterable) and not isinstance(node, str):
+        for child in node:
+            _count_refs(child, builtin_names, bound_names, refs, counts)
+
+
+def collect_all_names(node: itir.Node) -> tuple[set[str], set[str]]:
+    """
+    Return the names of all references and of all symbols in an expression, bound or not.
+
+    >>> import gt4py.next.iterator.ir_utils.ir_makers as im
+    >>> refs, syms = collect_all_names(im.lambda_("x")(im.call("f")("x", "y")))
+    >>> sorted(refs), sorted(syms)
+    (['f', 'x', 'y'], ['x'])
+    """
+    refs: set[str] = set()
+    syms: set[str] = set()
+    stack: list[itir.Node] = [node]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, itir.SymRef):
+            refs.add(node.id)
+        elif isinstance(node, itir.FunCall):
+            stack.append(node.fun)
+            stack.extend(node.args)
+        elif isinstance(node, itir.Lambda):
+            syms.update(param.id for param in node.params)
+            stack.append(node.expr)
+        else:
+            assert isinstance(node, itir.Expr)
+    return refs, syms
 
 
 @overload

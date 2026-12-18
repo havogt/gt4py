@@ -5,9 +5,12 @@
 #
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
+import copy
+
 import pytest
 
 from gt4py.next import utils
+from gt4py.next.iterator import ir
 from gt4py.next.iterator.ir_utils import ir_makers as im
 from gt4py.next.iterator.transforms import inline_lambdas
 from gt4py.next.iterator.transforms.collapse_tuple import CollapseTuple
@@ -17,6 +20,16 @@ from next_tests.integration_tests.cases_utils import KDim
 
 
 int_type = ts.ScalarType(kind=ts.ScalarKind.INT32)
+
+
+def _metadata(node):
+    return copy.deepcopy(
+        [
+            (n.type, n.location, dict(getattr(n, "__node_annex__", {}) and n.annex.__dict__))
+            for n in node.pre_walk_values()
+            if isinstance(n, ir.Node)
+        ]
+    )
 
 
 def test_simple_make_tuple_tuple_get(uids: utils.IDGeneratorPool):
@@ -96,6 +109,21 @@ def test_incompatible_size_make_tuple_tuple_get(uids: utils.IDGeneratorPool):
         uids=uids,
     )
     assert actual == testee  # did nothing
+
+
+def test_input_metadata_is_not_modified(uids: utils.IDGeneratorPool):
+    tup = im.make_tuple(im.ref("first", int_type), im.ref("second", int_type))
+    testee = im.make_tuple(im.tuple_get(0, tup))
+    expected = _metadata(testee)
+    CollapseTuple.apply(
+        testee,
+        remove_letified_make_tuple_elements=False,
+        enabled_transformations=CollapseTuple.Transformation.COLLAPSE_MAKE_TUPLE_TUPLE_GET,
+        allow_undeclared_symbols=True,
+        within_stencil=False,
+        uids=uids,
+    )
+    assert _metadata(testee) == expected
 
 
 def test_simple_tuple_get_make_tuple(uids: utils.IDGeneratorPool):

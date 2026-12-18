@@ -21,10 +21,10 @@ from gt4py.next.iterator.ir_utils import (
     ir_makers as im,
     misc as ir_misc,
 )
-from gt4py.next.iterator.transforms import fixed_point_transformation
+from gt4py.next.iterator.transforms import fixed_point_transformation, reuse_unchanged
 
 
-class UndoCanonicalizeMinus(eve.NodeTranslator):
+class UndoCanonicalizeMinus(reuse_unchanged.ReuseUnchangedTranslator):
     PRESERVED_ANNEX_ATTRS = (
         "type",
         "domain",
@@ -32,6 +32,12 @@ class UndoCanonicalizeMinus(eve.NodeTranslator):
 
     def visit_FunCall(self, node: ir.FunCall, **kwargs) -> ir.Node:
         node = super().generic_visit(node, **kwargs)
+        new_node = self._undo(node)
+        if new_node is not node:
+            new_node.type, new_node.location = node.type, node.location
+        return new_node
+
+    def _undo(self, node: ir.FunCall) -> ir.FunCall:
         # `a + (-b)` -> `a - b` , `-a + b` -> `b - a`, `-a + (-b)` -> `-a - b`
         if cpm.is_call_to(node, "plus"):
             a, b = node.args

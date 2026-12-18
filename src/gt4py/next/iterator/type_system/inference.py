@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import functools
 from collections.abc import Callable
@@ -260,7 +259,6 @@ class ITIRTypeInference(eve.NodeTranslator):
         node: T,
         *,
         offset_provider_type: common.OffsetProviderType,
-        inplace: bool = False,
         allow_undeclared_symbols: bool = False,
     ) -> T:
         """
@@ -271,7 +269,6 @@ class ITIRTypeInference(eve.NodeTranslator):
 
         Keyword Arguments:
             offset_provider_type: Offset provider dictionary.
-            inplace: Write types directly to the given ``node`` instead of returning a copy.
             allow_undeclared_symbols: Allow references to symbols that don't have a corresponding
               declaration. This is useful for testing or inference on partially inferred sub-nodes.
 
@@ -324,6 +321,7 @@ class ITIRTypeInference(eve.NodeTranslator):
         #  becomes invalid (e.g. the shift part of ``shift(...)(it)`` has a different type when used
         #  on a different iterator). For now we just delete all types in case we are working an
         #   parts of a program.
+        # Note that this also creates a copy, such that the types are never written to the given node.
         node = SanitizeTypes().visit(node)
 
         if isinstance(node, itir.Program):
@@ -337,8 +335,6 @@ class ITIRTypeInference(eve.NodeTranslator):
             allow_undeclared_symbols=allow_undeclared_symbols,
             reinfer=False,
         )
-        if not inplace:
-            node = copy.deepcopy(node)
         instance.visit(node, ctx=_INITIAL_CONTEXT)
         return node
 
