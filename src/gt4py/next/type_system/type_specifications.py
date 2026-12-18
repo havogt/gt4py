@@ -15,7 +15,9 @@ from gt4py.eve import datamodels as eve_datamodels, type_definitions as eve_type
 from gt4py.next import common
 
 
-class TypeSpec(eve_datamodels.DataModel, kw_only=False, frozen=True): ...  # type: ignore[call-arg]
+class TypeSpec(eve_datamodels.DataModel, kw_only=False, frozen=True, skip_copy=True):  # type: ignore[call-arg]
+    # Instances are never mutated.
+    pass
 
 
 class DataType(TypeSpec):
