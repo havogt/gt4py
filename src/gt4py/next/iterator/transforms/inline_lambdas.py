@@ -98,6 +98,9 @@ def inline_lambda(  # see todo above
     new_expr = RemapSymbolRefs().visit(fun.expr, symbol_map=symbol_map)
 
     if all(eligible_params):
+        if new_expr is fun.expr or any(new_expr is arg for arg in node.args):
+            # the root is modified below, but belongs to the input
+            new_expr = _copy_root(new_expr)
         new_expr.location = node.location
     else:
         new_expr = ir.FunCall(
@@ -115,6 +118,16 @@ def inline_lambda(  # see todo above
             setattr(new_expr.annex, attr, getattr(node.annex, attr))
     itir_inference.copy_type(from_=node, to=new_expr, allow_untyped=True)
     return new_expr
+
+
+def _copy_root(node: ir.Expr) -> ir.Expr:
+    new_node = node.__class__(
+        **{name: getattr(node, name) for name in node.__datamodel_fields__.keys()}
+    )
+    for attr in ("type", "recorded_shifts", "domain"):
+        if hasattr(node.annex, attr):
+            setattr(new_node.annex, attr, getattr(node.annex, attr))
+    return new_node
 
 
 T = TypeVar("T", bound=ir.Expr)

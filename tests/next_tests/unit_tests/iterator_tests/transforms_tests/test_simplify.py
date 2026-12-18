@@ -6,9 +6,12 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import copy
+
 import pytest
 
 from gt4py.eve import SourceLocation
+from gt4py.next.iterator import ir
 from gt4py.next.iterator.ir_utils import ir_makers as im
 from gt4py.next.iterator.transforms import simplify
 from gt4py.next.iterator.transforms.simplify import Simplify
@@ -169,6 +172,37 @@ def test_input_is_not_modified():
     testee.location = SourceLocation("file", 1, 1)
     assert Simplify.apply(testee) == a
     assert a.location is None
+
+
+def _folded_to_child_with_domain():
+    testee = im.plus(im.ref("a", T), 0)
+    testee.type = T
+    testee.annex.domain = "domain"
+    return testee
+
+
+def _partially_typed():
+    testee = im.minus("a", "b")
+    testee.type = T
+    return testee
+
+
+@pytest.mark.parametrize("factory", [_folded_to_child_with_domain, _partially_typed])
+def test_input_metadata_is_not_modified(factory):
+    testee = factory()
+    expected = _metadata(testee)
+    Simplify.apply(testee)
+    assert _metadata(testee) == expected
+
+
+def _metadata(node):
+    return copy.deepcopy(
+        [
+            (n.type, n.location, dict(getattr(n, "__node_annex__", {}) and n.annex.__dict__))
+            for n in node.pre_walk_values()
+            if isinstance(n, ir.Node)
+        ]
+    )
 
 
 def _nested_lets(depth):

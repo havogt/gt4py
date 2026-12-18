@@ -6,11 +6,15 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import copy
+
 import pytest
 
 from gt4py.next.type_system import type_specifications as ts
+from gt4py.eve import SourceLocation
+from gt4py.next.iterator import ir
 from gt4py.next.iterator.ir_utils import ir_makers as im
-from gt4py.next.iterator.transforms.inline_lambdas import InlineLambdas
+from gt4py.next.iterator.transforms.inline_lambdas import InlineLambdas, inline_lambda
 
 
 test_data = [
@@ -105,3 +109,24 @@ def test_type_preservation():
     testee.type = testee.annex.type = ts.ScalarType(kind=ts.ScalarKind.FLOAT32)
     inlined = InlineLambdas.apply(testee)
     assert inlined.type == inlined.annex.type == ts.ScalarType(kind=ts.ScalarKind.FLOAT32)
+
+
+def _metadata(node):
+    return copy.deepcopy(
+        [
+            (n.type, n.location, dict(getattr(n, "__node_annex__", {}) and n.annex.__dict__))
+            for n in node.pre_walk_values()
+            if isinstance(n, ir.Node)
+        ]
+    )
+
+
+@pytest.mark.parametrize("body", [im.plus("b", 1), im.ref("x")], ids=["unchanged_body", "argument"])
+def test_input_metadata_is_not_modified(body):
+    arg = im.plus("c", 1)
+    body.location = arg.location = SourceLocation("file", 1, 1)
+    testee = im.let("x", arg)(body)
+    testee.annex.domain = "domain"
+    expected = _metadata(testee)
+    inline_lambda(testee)
+    assert _metadata(testee) == expected

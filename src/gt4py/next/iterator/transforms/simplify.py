@@ -146,6 +146,12 @@ _EMPTY_ENV = _Env({}, frozenset())
 _T = TypeVar("_T", bound=itir.Node)
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _ConstantFolding(constant_folding.ConstantFolding):
+    # A fold can return a child of the input, which must not be modified.
+    PRESERVED_ANNEX_ATTRS = ()  # type: ignore[assignment]
+
+
 @dataclasses.dataclass
 class Simplify(reuse_unchanged.ReuseUnchangedTranslator):
     """
@@ -169,9 +175,7 @@ class Simplify(reuse_unchanged.ReuseUnchangedTranslator):
     """
 
     _occurrences: _Occurrences = dataclasses.field(default_factory=_Occurrences)
-    _constant_folding: constant_folding.ConstantFolding = dataclasses.field(
-        default_factory=constant_folding.ConstantFolding
-    )
+    _constant_folding: _ConstantFolding = dataclasses.field(default_factory=_ConstantFolding)
 
     @classmethod
     def apply(cls, node: _T) -> _T:
@@ -235,7 +239,12 @@ class Simplify(reuse_unchanged.ReuseUnchangedTranslator):
     def _fold(self, node: itir.FunCall) -> itir.Expr:
         new_node = self._constant_folding.fp_transform(node)
         assert isinstance(new_node, itir.Expr)
-        if new_node is not node and node.type is not None:
+        # `reinfer` types the untyped nodes it reaches, which are new only if all arguments are typed.
+        if (
+            new_node is not node
+            and node.type is not None
+            and all(arg.type is not None for arg in node.args)
+        ):
             type_inference.reinfer(new_node)
         return new_node
 

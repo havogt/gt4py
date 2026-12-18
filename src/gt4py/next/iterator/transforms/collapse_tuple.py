@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import enum
 import functools
@@ -242,6 +243,10 @@ class CollapseTuple(
                 offset_provider_type=offset_provider_type,
                 allow_undeclared_symbols=allow_undeclared_symbols,
             )
+        else:
+            # The rules modify the nodes they visit, e.g. their type, and unchanged nodes are not
+            # copied, so they need a private copy, which `infer` makes in the other case.
+            node = copy.deepcopy(node)
 
         instance = cls(
             enabled_transformations=enabled_transformations,
