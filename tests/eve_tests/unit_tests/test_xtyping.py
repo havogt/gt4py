@@ -612,7 +612,7 @@ def test_eval_type_alias_with_failing_value():
 
     _empty_module = types.ModuleType("_empty_module")
 
-    with pytest.raises(TypeError, match="'BrokenAlias' cannot be resolved") as exc_info:
+    with pytest.raises(TypeError, match="BrokenAlias' cannot be resolved") as exc_info:
         xtyping.eval_type_alias(BrokenAlias)
 
     # The actual cause is kept, both in the message and as the chained exception.

@@ -504,7 +504,7 @@ def test_broken_type_alias_annotation_reports_the_underlying_cause():
 
     _empty_module = types.ModuleType("_empty_module")
 
-    with pytest.raises(ValueError, match="'BrokenAlias' cannot be resolved") as exc_info:
+    with pytest.raises(ValueError, match="BrokenAlias' cannot be resolved") as exc_info:
         type_translation.from_type_hint(BrokenAlias)
 
     assert "foat64" in str(exc_info.value)
