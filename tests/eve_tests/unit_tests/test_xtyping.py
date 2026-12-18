@@ -14,6 +14,7 @@ import collections
 import collections.abc
 import contextlib
 import re
+import subprocess
 import sys
 import types
 import typing
@@ -201,6 +202,20 @@ def test_module_does_not_re_export_typing():
     )
 
 
+def test_import_emits_no_deprecation_warning():
+    # A fresh interpreter, since the module is already imported (and cached) here.
+    subprocess.run(
+        [
+            sys.executable,
+            "-W",
+            "error::DeprecationWarning:gt4py.eve.xtyping",
+            "-c",
+            "import gt4py.eve.xtyping",
+        ],
+        check=True,
+    )
+
+
 def test_module_has_no_getattr_fallback():
     """An unknown name must raise, not be forwarded to `typing`.
 
@@ -244,7 +259,8 @@ def test_forward_ref_default_namespace(prefix):
     resolved = xtyping.eval_forward_ref(f"{prefix}TypeAliasType")
     assert resolved is typing_extensions.TypeAliasType
     # ... the container protocols come from 'collections.abc' ...
-    assert xtyping.eval_forward_ref(f"{prefix}ByteString") is collections.abc.ByteString
+    if sys.version_info < (3, 15):
+        assert xtyping.eval_forward_ref(f"{prefix}ByteString") is collections.abc.ByteString
     assert xtyping.eval_forward_ref(f"{prefix}Sequence") is collections.abc.Sequence
     # ... and this module's own definitions are available too.
     assert xtyping.eval_forward_ref(f"{prefix}NestedTuple") is xtyping.NestedTuple

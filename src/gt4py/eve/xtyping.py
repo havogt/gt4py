@@ -30,6 +30,7 @@ import inspect
 import mmap
 import pickle
 import re
+import sys
 import types
 import typing
 from collections.abc import (
@@ -166,7 +167,8 @@ _NON_TYPING_ALIASES: Final[Mapping[str, Any]] = {
             "AsyncIterable",
             "AsyncIterator",
             "Awaitable",
-            "ByteString",
+            # Leaves 'typing.__all__' in 3.15, where even reading it warns.
+            *(("ByteString",) if sys.version_info < (3, 15) else ()),
             "Callable",
             "Collection",
             "Container",
