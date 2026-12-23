@@ -129,6 +129,50 @@ def _process_symbolic_domains_option(
     return symbolic_domain_sizes
 
 
+def _shared_prefix(
+    ir: itir.Program,
+    *,
+    offset_provider: common.OffsetProvider,
+    symbolic_domain_sizes: Optional[dict[str, itir.Expr]],
+    uids: utils.IDGeneratorPool,
+    fold_constants: bool,
+) -> itir.Program:
+    offset_provider_type = common.offset_provider_to_type(offset_provider)
+
+    ir = inline_fundefs.inline_fundefs(ir)
+    ir = NormalizeShifts().visit(ir)
+
+    # TODO(tehrengruber): Many iterator test contain lifts that need to be inlined, e.g.
+    #  test_can_deref. We didn't notice previously as FieldOpFusion did this implicitly everywhere.
+    ir = inline_lifts.InlineLifts().visit(ir)
+
+    # required for dead-code-elimination and `prune_empty_concat_where` pass
+    ir = concat_where.expand_tuple_args(ir, offset_provider_type=offset_provider_type)  # type: ignore[assignment]  # always an itir.Program
+    ir = expand_tuple_maps.ExpandTupleMaps.apply(
+        ir, uids=uids, offset_provider_type=offset_provider_type
+    )
+    ir = dead_code_elimination.dead_code_elimination(
+        ir, uids=uids, offset_provider_type=offset_provider_type
+    )  # domain inference does not support dead-code
+    ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
+        ir, offset_provider_type=offset_provider_type, uids=uids
+    )  # domain inference does not support dynamic offsets yet
+    ir = infer_domain_ops.InferDomainOps.apply(ir)
+    ir = concat_where.canonicalize_domain_argument(ir)
+    if fold_constants:
+        ir = ConstantFolding.apply(ir)  # type: ignore[assignment]  # always an itir.Program
+
+    ir = infer_domain.infer_program(
+        ir,
+        offset_provider=offset_provider,
+        symbolic_domain_sizes=symbolic_domain_sizes,
+    )
+    ir = prune_empty_concat_where.prune_empty_concat_where(
+        ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
+    )
+    return remove_broadcast.RemoveBroadcast.apply(ir)
+
+
 # TODO(tehrengruber): Revisit interface to configure temporary extraction. We currently forward
 #  `extract_temporaries` and `temporary_extraction_heuristics` which is inconvenient.
 def apply_common_transforms(
@@ -160,35 +204,13 @@ def apply_common_transforms(
     uids = utils.IDGeneratorPool()
 
     ir = MergeLet().visit(ir)
-    ir = inline_fundefs.inline_fundefs(ir)
-    ir = NormalizeShifts().visit(ir)
-
-    # TODO(tehrengruber): Many iterator test contain lifts that need to be inlined, e.g.
-    #  test_can_deref. We didn't notice previously as FieldOpFusion did this implicitly everywhere.
-    ir = inline_lifts.InlineLifts().visit(ir)
-
-    ir = concat_where.expand_tuple_args(ir, offset_provider_type=offset_provider_type)  # type: ignore[assignment]  # always an itir.Program
-    ir = expand_tuple_maps.ExpandTupleMaps.apply(
-        ir, uids=uids, offset_provider_type=offset_provider_type
-    )
-    ir = dead_code_elimination.dead_code_elimination(
-        ir, uids=uids, offset_provider_type=offset_provider_type
-    )  # domain inference does not support dead-code
-    ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
-        ir, offset_provider_type=offset_provider_type, uids=uids
-    )  # domain inference does not support dynamic offsets yet
-    ir = infer_domain_ops.InferDomainOps.apply(ir)
-    ir = concat_where.canonicalize_domain_argument(ir)
-
-    ir = infer_domain.infer_program(
+    ir = _shared_prefix(
         ir,
         offset_provider=offset_provider,
         symbolic_domain_sizes=symbolic_domain_sizes,
+        uids=uids,
+        fold_constants=False,
     )
-    ir = prune_empty_concat_where.prune_empty_concat_where(
-        ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
-    )
-    ir = remove_broadcast.RemoveBroadcast.apply(ir)
 
     ir = concat_where.transform_to_as_fieldop(ir)
 
@@ -274,39 +296,16 @@ def apply_fieldview_transforms(
     #  to work with / translate domains.
     use_max_domain_range_on_unstructured_shift: Optional[bool] = None,
 ) -> itir.Program:
-    offset_provider_type = common.offset_provider_to_type(offset_provider)
-
     uids = utils.IDGeneratorPool()
 
     symbolic_domain_sizes = _process_symbolic_domains_option(
         ir, offset_provider, None, use_max_domain_range_on_unstructured_shift
     )
 
-    ir = inline_fundefs.inline_fundefs(ir)
-    # required for dead-code-elimination and `prune_empty_concat_where` pass
-    ir = concat_where.expand_tuple_args(ir, offset_provider_type=offset_provider_type)  # type: ignore[assignment]  # always an itir.Program
-    ir = expand_tuple_maps.ExpandTupleMaps.apply(
-        ir, uids=uids, offset_provider_type=offset_provider_type
-    )
-
-    ir = dead_code_elimination.dead_code_elimination(
-        ir, offset_provider_type=offset_provider_type, uids=uids
-    )
-    ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
-        ir, offset_provider_type=offset_provider_type, uids=uids
-    )  # domain inference does not support dynamic offsets yet
-
-    ir = infer_domain_ops.InferDomainOps.apply(ir)
-    ir = concat_where.canonicalize_domain_argument(ir)
-    ir = ConstantFolding.apply(ir)  # type: ignore[assignment]  # always an itir.Program
-
-    ir = infer_domain.infer_program(
+    return _shared_prefix(
         ir,
-        symbolic_domain_sizes=symbolic_domain_sizes,
         offset_provider=offset_provider,
+        symbolic_domain_sizes=symbolic_domain_sizes,
+        uids=uids,
+        fold_constants=True,
     )
-    ir = prune_empty_concat_where.prune_empty_concat_where(
-        ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
-    )
-    ir = remove_broadcast.RemoveBroadcast.apply(ir)
-    return ir
