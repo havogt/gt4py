@@ -288,7 +288,7 @@ def test_infinity_literal_not_modified(testee):
     actual = constant_folding.ConstantFolding.apply(testee)
     assert actual.annex.domain == "domain"
     for literal in (itir.InfinityLiteral.POSITIVE, itir.InfinityLiteral.NEGATIVE):
-        assert not hasattr(literal.annex, "domain")
+        assert not hasattr(getattr(literal, "__node_annex__", None), "domain")
         assert literal.location is None
 
 

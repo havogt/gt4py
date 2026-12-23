@@ -75,7 +75,7 @@ def fold_min_max(node: ir.FunCall) -> ir.Expr | None:
 def fold_min_max_plus(node: ir.FunCall) -> ir.Expr | None:
     if isinstance(node.fun, ir.SymRef) and cpm.is_call_to(node, ("minimum", "maximum")):
         arg0, arg1 = node.args
-        # `maximum(a + 1, a)` -> `a + 1`
+        # `maximum(a + 1, a)` -> `a + maximum(1, 0)`
         if cpm.is_call_to(arg0, "plus"):
             if arg0.args[0] == arg1:
                 return im.plus(arg0.args[0], im.call(node.fun.id)(arg0.args[1], 0))
@@ -251,8 +251,6 @@ RULES: Final[tuple[rewriting.Rule, ...]] = (
 
 
 class ConstantFolding(rewriting.UnchangedNodeTranslator):
-    PRESERVED_ANNEX_ATTRS = ("domain",)
-
     def __init__(self) -> None:
         self._fold = rewriting.Walk(RULES)
         # `canonicalize_minus` would undo this rule, hence the separate walk.

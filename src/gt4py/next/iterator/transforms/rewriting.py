@@ -59,7 +59,8 @@ class UnchangedNodeTranslator(visitors.ImmutableLeafSharingTranslator):
             if not changed:
                 return node
             new_node = node.__class__(**new_children)
-            self._preserve_annex(node, new_node)
+            if getattr(node, "__node_annex__", None):  # accessing `node.annex` would create it
+                self._preserve_annex(node, new_node)
             return new_node
 
         if isinstance(node, list):

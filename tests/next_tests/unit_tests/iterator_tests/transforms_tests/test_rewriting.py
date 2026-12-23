@@ -68,11 +68,12 @@ def program(expr: itir.Expr, domain: itir.Expr | None = None) -> itir.Program:
 
 
 def snapshot(node: itir.Node) -> list:
-    """Collect identity, location, type and annex of all nodes."""
-    return [
-        (id(n), n.location, n.type, dict(vars(getattr(n, "__node_annex__", eve.utils.Namespace()))))
-        for n in node.pre_walk_values().if_isinstance(itir.Node)
-    ]
+    """Collect identity, location, type and annex (`None` if not created) of all nodes."""
+    result = []
+    for n in node.pre_walk_values().if_isinstance(itir.Node):
+        annex = getattr(n, "__node_annex__", None)
+        result.append((id(n), n.location, n.type, None if annex is None else dict(vars(annex))))
+    return result
 
 
 @pytest.mark.parametrize(
@@ -179,12 +180,12 @@ def test_input_not_modified():
     testee = im.call("wrap")(child)
     testee.location = LOC_A
     testee.annex.domain = "domain"
-    testee = im.make_tuple(testee, im.call("wrap")(im.call("a")()))
+    testee = im.make_tuple(testee, im.call("h")(im.call("wrap")(im.call("a")())))
     before, structure = snapshot(testee), copy.deepcopy(testee)
 
     actual = rewriting.Walk([unwrap, rename_a]).visit(testee)
 
-    assert actual == im.make_tuple("b", im.call("renamed")())
+    assert actual == im.make_tuple("b", im.call("h")(im.call("renamed")()))
     assert vars(actual.args[0].annex) == {"other": "other", "domain": "domain"}
     assert actual.args[0].location == LOC_A
     assert testee == structure
@@ -268,8 +269,14 @@ def test_not_converging():
         rewriting.Walk([f_to_g, g_to_f]).visit(im.call("f")("a"))
 
 
-def test_many_rewrites_at_one_node():
-    testee = im.ref("b")
-    for _ in range(200):
-        testee = im.call("wrap")(testee)
-    assert rewriting.Walk([], before_children=[unwrap]).visit(testee) == im.ref("b")
+def test_rewrite_limit():
+    def nested(depth: int) -> itir.Expr:
+        node = im.ref("b")
+        for _ in range(depth):
+            node = im.call("wrap")(node)
+        return node
+
+    walk = rewriting.Walk([], before_children=[unwrap])
+    assert walk.visit(nested(rewriting._MAX_REWRITES_PER_NODE)) == im.ref("b")
+    with pytest.raises(RuntimeError, match="did not converge"):
+        walk.visit(nested(rewriting._MAX_REWRITES_PER_NODE + 1))
