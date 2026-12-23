@@ -8,9 +8,14 @@
 
 import pytest
 
+from gt4py import eve
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import ir_makers as im
 from gt4py.next.iterator.transforms import constant_folding
+from gt4py.next.type_system import type_specifications as ts
+
+
+float_type = ts.ScalarType(kind=ts.ScalarKind.FLOAT64)
 
 
 @pytest.mark.parametrize(
@@ -226,3 +231,81 @@ def test_constant_folding(test_case):
     testee, expected = test_case
     actual = constant_folding.ConstantFolding.apply(testee)
     assert actual == im.ensure_expr(expected)
+
+
+@pytest.mark.parametrize(
+    "testee",
+    [
+        im.call("f")("a", 1),
+        im.minus("a", "b"),
+        im.lambda_("a")(im.make_tuple(im.minus("a", 1), im.minus(im.call("neg")("a"), "b"))),
+    ],
+    ids=str,
+)
+def test_no_change_returns_same_object(testee):
+    assert constant_folding.ConstantFolding.apply(testee) is testee
+
+
+def test_no_change_keeps_type():
+    testee = im.minus("a", "b")
+    testee.type = float_type
+    assert constant_folding.ConstantFolding.apply(testee) is testee
+    assert testee.type == float_type
+
+
+def test_lost_domain_is_a_change():
+    # the literal is rebuilt without the domain, which `==` does not see
+    testee = im.minus("a", 1)
+    testee.args[1].annex.domain = "domain"
+    actual = constant_folding.ConstantFolding.apply(testee)
+    assert actual == testee
+    assert actual is not testee
+    assert testee.args[1].annex.domain == "domain"
+
+
+def test_minus_keeps_domain_and_location():
+    testee = im.minus("a", "b")
+    testee.annex.domain = "domain"
+    testee.location = eve.SourceLocation("file", 1, 1)
+    actual = constant_folding.ConstantFolding.apply(im.make_tuple(testee, im.plus(1, 1)))
+    assert actual == im.make_tuple(im.minus("a", "b"), 2)
+    assert actual.args[0].annex.domain == "domain"
+    assert actual.args[0].location == testee.location
+
+
+@pytest.mark.parametrize(
+    "testee",
+    [
+        im.call("maximum")("a", itir.InfinityLiteral.POSITIVE),
+        im.call("minimum")("a", itir.InfinityLiteral.NEGATIVE),
+        im.plus("a", itir.InfinityLiteral.POSITIVE),
+    ],
+    ids=str,
+)
+def test_infinity_literal_not_modified(testee):
+    testee.annex.domain = "domain"
+    testee.location = eve.SourceLocation("file", 1, 1)
+    actual = constant_folding.ConstantFolding.apply(testee)
+    assert actual.annex.domain == "domain"
+    for literal in (itir.InfinityLiteral.POSITIVE, itir.InfinityLiteral.NEGATIVE):
+        assert not hasattr(literal.annex, "domain")
+        assert literal.location is None
+
+
+def test_returned_child_not_modified():
+    child = im.ref("a")
+    testee = im.plus(child, 0)
+    testee.annex.domain = "domain"
+    testee.location = eve.SourceLocation("file", 1, 1)
+    actual = constant_folding.ConstantFolding.apply(testee)
+    assert actual == im.ref("a")
+    assert actual.annex.domain == "domain"
+    assert not hasattr(child.annex, "domain")
+    assert child.location is None
+
+
+def test_infinity_plus_infinity_raises():
+    with pytest.raises(AssertionError):
+        constant_folding.ConstantFolding.apply(
+            im.plus(itir.InfinityLiteral.POSITIVE, itir.InfinityLiteral.POSITIVE)
+        )
