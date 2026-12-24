@@ -35,6 +35,11 @@ def op(*args):
             im.let("x", op("a"))(op("x", "x")), im.let("x", op("a"))(op("x", "x")), id="multi_use"
         ),
         pytest.param(im.let("x", op("a"))("b"), im.ref("b"), id="unused"),
+        pytest.param(
+            im.let("x", op("a"))(im.as_fieldop("deref")(im.if_("c", "x", "b"))),
+            im.as_fieldop("deref")(im.if_("c", op("a"), "b")),
+            id="single_use_in_branch_of_as_fieldop_arg",
+        ),
         pytest.param(im.let("x", "a")(op("x", "x")), op("a", "a"), id="trivial"),
         pytest.param(
             im.let(("x", op("a")), ("y", op("b")), ("z", "c"))(op("x", "x", "y", "z", "z")),
@@ -96,6 +101,15 @@ def op(*args):
             ),
             im.let("x", op("a"))(op(op(1, "x"), op(2, "x"))),
             id="opcount_of_name_in_returned_function",
+        ),
+        pytest.param(
+            im.let("x", op("a"))(
+                im.let("h", im.lambda_("g")(op(im.call("g")(1), im.call("g")(2))))(
+                    im.call("h")(im.lambda_("p")(op("p", "x")))
+                )
+            ),
+            im.let("x", op("a"))(op(op(1, "x"), op(2, "x"))),
+            id="opcount_of_name_in_function_passed_to_function",
         ),
         pytest.param(
             im.let("x", op("a"))(im.let("y", "x")(im.plus("y", "y"))),

@@ -34,7 +34,8 @@ def inline_and_fold(node: _T) -> _T:
 
     - An argument is inlined if its parameter is used at most once, or if it is trivial (e.g. a
       symbol or literal) or a lambda function. Hence, no operation is duplicated, except for those in
-      the body of a lambda function that is called more than once.
+      the body of a lambda function that is called more than once and for arguments captured by a
+      function that another function returns.
     - Constants are folded as in `ConstantFolding`.
 
     The input is not modified, but the result can share nodes with it. Expressions in the result have
@@ -116,11 +117,17 @@ class _Uses:
                 self._visit(branch, counts)
             else:
                 self._visit(fun, counts)
-                # The name might refer to a lambda function.
-                is_user_function = isinstance(fun, itir.SymRef) and fun.id not in builtins.BUILTINS
+                # The callee might become a lambda function, which can call its argument repeatedly.
+                is_builtin = isinstance(fun, itir.SymRef) and fun.id in builtins.BUILTINS
+                can_be_lambda = not is_builtin and _can_be_duplicable(fun)
                 for arg in node.args:
-                    if is_user_function:
-                        self._visit_and_store_free_names(arg, counts)
+                    if can_be_lambda:
+                        is_function = not isinstance(arg, _TRIVIAL_NODES) and _can_be_duplicable(
+                            arg
+                        )
+                        self._visit_and_store_free_names(
+                            arg, counts, factor=2 if is_function else 1
+                        )
                     else:
                         self._visit(arg, counts)
         elif isinstance(node, itir.Lambda):
