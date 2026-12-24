@@ -27,6 +27,7 @@ from gt4py.next.iterator.transforms import (
     fixed_point_transformation,
     inline_lambdas,
     inline_lifts,
+    rewriting,
     symbol_ref_utils,
 )
 from gt4py.next.iterator.type_system import (
@@ -116,7 +117,9 @@ def _flattened_as_fieldop_param_el_name(param: str, idx: int) -> str:
 #  should revisit the pattern here and try to find a more general mechanism.
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CollapseTuple(
-    fixed_point_transformation.CombinedFixedPointTransform, eve.PreserveLocationVisitor
+    fixed_point_transformation.CombinedFixedPointTransform,
+    rewriting.UnchangedNodeTranslator,
+    eve.PreserveLocationVisitor,
 ):
     """
     Simplifies `make_tuple`, `tuple_get` calls.
@@ -177,6 +180,12 @@ class CollapseTuple(
     uids: utils.IDGeneratorPool
     enabled_transformations: Transformation = Transformation.all()  # noqa: RUF009 [function-call-in-dataclass-default-argument]
 
+    #: Results of `visit`, by `id` and `within_stencil`. They are not visited again when they are part
+    #: of a transformed node. The nodes are stored to keep them alive, as an `id` can be reused.
+    _visited: dict[tuple[int, bool], itir.Node] = dataclasses.field(
+        init=False, repr=False, default_factory=dict
+    )
+
     REINFER_TYPES = True
 
     PRESERVED_ANNEX_ATTRS = ("type", "domain")
@@ -233,6 +242,9 @@ class CollapseTuple(
                 offset_provider_type=offset_provider_type,
                 allow_undeclared_symbols=allow_undeclared_symbols,
             )
+        else:
+            # The transformations write types to the nodes they visit. `infer` returns a copy.
+            node = ir_misc.copy_tree(node)
 
         instance = cls(
             enabled_transformations=enabled_transformations,
@@ -259,8 +271,14 @@ class CollapseTuple(
     def visit(self, node, **kwargs):
         if cpm.is_call_to(node, "as_fieldop"):
             kwargs = {**kwargs, "within_stencil": True}
+        if not isinstance(node, itir.Expr):
+            return super().visit(node, **kwargs)
 
-        return super().visit(node, **kwargs)
+        if (id(node), kwargs["within_stencil"]) in self._visited:
+            return node
+        new_node = super().visit(node, **kwargs)
+        self._visited[id(new_node), kwargs["within_stencil"]] = new_node
+        return new_node
 
     def transform_collapse_make_tuple_tuple_get(
         self, node: itir.FunCall, **kwargs

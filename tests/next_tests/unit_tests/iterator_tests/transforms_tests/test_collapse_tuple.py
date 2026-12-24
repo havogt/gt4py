@@ -8,12 +8,14 @@
 import pytest
 
 from gt4py.next import utils
+from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import ir_makers as im
 from gt4py.next.iterator.transforms import inline_lambdas
 from gt4py.next.iterator.transforms.collapse_tuple import CollapseTuple
 from gt4py.next.iterator.type_system import type_specifications as it_ts
 from gt4py.next.type_system import type_specifications as ts
 from next_tests.integration_tests.cases_utils import KDim
+from next_tests.unit_tests.iterator_tests.transforms_tests.utils import metadata
 
 
 int_type = ts.ScalarType(kind=ts.ScalarKind.INT32)
@@ -542,3 +544,55 @@ def test_flatten_as_fieldop_args_identical_subtrees_transformed_equally(
     )
     assert actual.args[0] != subtree()  # the transformation applied
     assert actual.args[0] == actual.args[1]
+
+
+@pytest.mark.parametrize(
+    "transformations",
+    [
+        CollapseTuple.Transformation.COLLAPSE_MAKE_TUPLE_TUPLE_GET,  # does not infer types
+        ~CollapseTuple.Transformation.PROPAGATE_TO_IF_ON_TUPLES,
+    ],
+)
+def test_input_metadata_is_not_modified(transformations, uids: utils.IDGeneratorPool):
+    tup = im.make_tuple(im.ref("first", int_type), im.ref("second", int_type))
+    testee = im.make_tuple(im.tuple_get(0, tup))
+    testee.annex.domain = "domain"
+    expected = metadata(testee)
+    CollapseTuple.apply(
+        testee,
+        remove_letified_make_tuple_elements=False,
+        enabled_transformations=transformations,
+        allow_undeclared_symbols=True,
+        within_stencil=False,
+        uids=uids,
+    )
+    assert metadata(testee) == expected
+
+
+def test_visited_subtrees_are_not_visited_again(monkeypatch, uids: utils.IDGeneratorPool):
+    # each let is inlined and its body visited again
+    transformed = 0
+    original = CollapseTuple.transform
+
+    def count(self, node, **kwargs):
+        nonlocal transformed
+        transformed += isinstance(node, itir.FunCall) and str(node.fun) == "neg"
+        return original(self, node, **kwargs)
+
+    monkeypatch.setattr(CollapseTuple, "transform", count)
+    CollapseTuple.apply(
+        im.let("t", im.make_tuple(im.ref("a", int_type), im.ref("b", int_type)))(
+            im.let("s", im.make_tuple(im.ref("c", int_type), im.ref("d", int_type)))(
+                im.make_tuple(
+                    im.call("neg")(im.ref("x", int_type)),
+                    im.tuple_get(0, "t"),
+                    im.tuple_get(0, "s"),
+                )
+            )
+        ),
+        enabled_transformations=CollapseTuple.Transformation.INLINE_TRIVIAL_MAKE_TUPLE,
+        allow_undeclared_symbols=True,
+        within_stencil=False,
+        uids=uids,
+    )
+    assert transformed == 1
