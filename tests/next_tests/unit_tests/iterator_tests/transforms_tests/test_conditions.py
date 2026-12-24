@@ -188,6 +188,15 @@ def test_swap_mask_branches_in_stencil():
     assert _apply_rule(conditions.swap_mask_branches, testee) == stencil(y, x)("m", "a", "b")
 
 
+def test_swap_mask_branches_uses_positions_of_params():
+    where = im.as_fieldop(
+        im.lambda_("y", "unused", "c", "x")(im.if_(im.deref("c"), im.deref("x"), im.deref("y")))
+    )
+    testee = where("b", "u", _negate("m"), "a")
+
+    assert _apply_rule(conditions.swap_mask_branches, testee) == where("a", "u", "m", "b")
+
+
 def test_swap_mask_branches_needs_single_use_of_mask():
     testee = im.as_fieldop(
         im.lambda_("c", "x", "y")(
@@ -266,6 +275,26 @@ def test_push_negation_into_let_keeps_other_binding():
     )
 
     assert conditions.canonicalize_conditions(testee) == expected
+
+
+def test_push_negation_into_let_of_typed_expr():
+    def infer(node):
+        return inference.infer(node, offset_provider_type={}, allow_undeclared_symbols=True)
+
+    def types(node):
+        return [n.type for n in node.pre_walk_values().if_isinstance(itir.Expr, itir.Sym)]
+
+    m, a, b = im.ref("m", bool_type), im.ref("a", i_field_type), im.ref("b", i_field_type)
+    # `not_(s)` is a field, but the scalar `s` is bound after the rewrite
+    scalar = im.let("s", m)("s")
+    typed_expr = infer(im.let("cond", _negate(scalar))(_where("cond", a, b)))
+    expected = im.let("cond", scalar)(_where("cond", b, a))
+
+    canonicalized = conditions.canonicalize_conditions(typed_expr)
+
+    assert canonicalized == expected
+    assert canonicalized.fun.params[0].type is None
+    assert types(infer(canonicalized)) == types(infer(expected))
 
 
 def test_push_negation_into_let_treats_each_param():
