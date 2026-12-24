@@ -273,6 +273,8 @@ class CollapseTuple(
             kwargs = {**kwargs, "within_stencil": True}
         if not isinstance(node, itir.Expr):
             return super().visit(node, **kwargs)
+        if not isinstance(node, (itir.FunCall, itir.Lambda)):
+            return node  # no transformation applies
 
         if (id(node), kwargs["within_stencil"]) in self._visited:
             return node

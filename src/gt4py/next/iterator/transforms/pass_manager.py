@@ -135,7 +135,6 @@ def _shared_prefix(
     offset_provider: common.OffsetProvider,
     symbolic_domain_sizes: Optional[dict[str, itir.Expr]],
     uids: utils.IDGeneratorPool,
-    fold_constants: bool,
 ) -> itir.Program:
     offset_provider_type = common.offset_provider_to_type(offset_provider)
 
@@ -159,8 +158,7 @@ def _shared_prefix(
     )  # domain inference does not support dynamic offsets yet
     ir = infer_domain_ops.InferDomainOps.apply(ir)
     ir = concat_where.canonicalize_domain_argument(ir)
-    if fold_constants:
-        ir = ConstantFolding.apply(ir)  # type: ignore[assignment]  # always an itir.Program
+    ir = ConstantFolding.apply(ir)  # type: ignore[assignment]  # always an itir.Program
 
     ir = infer_domain.infer_program(
         ir,
@@ -209,7 +207,6 @@ def apply_common_transforms(
         offset_provider=offset_provider,
         symbolic_domain_sizes=symbolic_domain_sizes,
         uids=uids,
-        fold_constants=False,
     )
 
     ir = concat_where.transform_to_as_fieldop(ir)
@@ -307,5 +304,4 @@ def apply_fieldview_transforms(
         offset_provider=offset_provider,
         symbolic_domain_sizes=symbolic_domain_sizes,
         uids=uids,
-        fold_constants=True,
     )

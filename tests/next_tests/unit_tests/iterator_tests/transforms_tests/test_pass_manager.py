@@ -45,13 +45,13 @@ def concat_where_tuple_scan_program() -> itir.Program:
     return _program(expr, im.domain(common.GridType.CARTESIAN, {KDim: (0, 5)}), k_field_type)
 
 
-def _record_shared_prefix(monkeypatch) -> list[tuple[dict, itir.Program]]:
+def _record_shared_prefix(monkeypatch) -> list[itir.Program]:
     calls = []
     original = pass_manager._shared_prefix
 
     def record(ir, **kwargs):
         result = original(ir, **kwargs)
-        calls.append((kwargs, result))
+        calls.append(result)
         return result
 
     monkeypatch.setattr(pass_manager, "_shared_prefix", record)
@@ -64,10 +64,7 @@ def test_drivers_run_same_prefix(monkeypatch, concat_where_tuple_scan_program):
     pass_manager.apply_common_transforms(concat_where_tuple_scan_program, offset_provider={})
     pass_manager.apply_fieldview_transforms(concat_where_tuple_scan_program, offset_provider={})
 
-    (common_kwargs, common_prefix), (fieldview_kwargs, fieldview_prefix) = calls
-    assert not common_kwargs["fold_constants"]
-    assert fieldview_kwargs["fold_constants"]
-
+    common_prefix, fieldview_prefix = calls
     assert common_prefix == fieldview_prefix
     # `==` on the IR ignores the inferred domains
     common_domains, fieldview_domains = (
@@ -105,7 +102,7 @@ def test_prefix_inlines_lifts_and_flattens_shifts(monkeypatch, driver):
 
     driver(program, offset_provider={})
 
-    ((_, prefix),) = calls
+    (prefix,) = calls
     lifts = (
         prefix.pre_walk_values()
         .if_isinstance(itir.SymRef)

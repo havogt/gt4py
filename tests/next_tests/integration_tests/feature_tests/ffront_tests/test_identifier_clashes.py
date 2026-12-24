@@ -13,7 +13,7 @@ import gt4py.next as gtx
 from gt4py.next import float64
 
 from next_tests.integration_tests import cases
-from next_tests.integration_tests.cases import KDim, cartesian_case
+from next_tests.integration_tests.cases import IDim, KDim, cartesian_case
 from next_tests.integration_tests.cases_utils import exec_alloc_descriptor
 
 
@@ -147,3 +147,115 @@ def test_program_names(cartesian_case):
 
     for testee in (new, main):
         cases.verify_with_default_data(cartesian_case, testee, ref=lambda a: a + 1.0)
+
+
+@gtx.field_operator
+def _square_plus(x: float64) -> float64:
+    return x * x + x
+
+
+@gtx.field_operator
+def _local_named_like_local_of_caller(y: float64) -> float64:
+    t = y * 2.0
+    return t * t + t
+
+
+@gtx.field_operator
+def _nested_local_named_like_local_of_caller(y: float64) -> float64:
+    t = y * 2.0
+    return _square_plus(t + 1.0) - t * t
+
+
+def _local_ref(y):
+    return (2 * y) ** 2 + 2 * y
+
+
+def _nested_local_ref(y):
+    return (2 * y + 1) ** 2 + (2 * y + 1) - (2 * y) ** 2
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_same_local(carry: float64, x: float64) -> float64:
+    t = x * 3.0
+    return _local_named_like_local_of_caller(x) - t * t
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_same_local_and_parameter(carry: float64, x: float64) -> float64:
+    t = x * 3.0
+    return _nested_local_named_like_local_of_caller(x + 1.0) - t * t - x * x
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_same_local_two_calls(carry: float64, x: float64) -> float64:
+    t = x * 3.0
+    return (
+        _nested_local_named_like_local_of_caller(t - 1.0)
+        - _nested_local_named_like_local_of_caller(t + 1.0)
+        - _local_named_like_local_of_caller(x)
+        - t * x
+    )
+
+
+@pytest.mark.uses_scan
+@pytest.mark.parametrize(
+    "testee, ref",
+    [
+        (_scan_same_local, lambda x: _local_ref(x) - (3 * x) ** 2),
+        (
+            _scan_same_local_and_parameter,
+            lambda x: _nested_local_ref(x + 1) - (3 * x) ** 2 - x**2,
+        ),
+        (
+            _scan_same_local_two_calls,
+            lambda x: (
+                _nested_local_ref(3 * x - 1)
+                - _nested_local_ref(3 * x + 1)
+                - _local_ref(x)
+                - 3 * x**2
+            ),
+        ),
+    ],
+    ids=["same_local", "same_local_and_parameter", "two_calls"],
+)
+def test_locals_of_function_called_in_scan(cartesian_case, testee, ref):
+    data = np.arange(12.0).reshape(3, 4)
+    a = gtx.as_field([IDim, KDim], data, allocator=cartesian_case.allocator)
+    out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
+
+    cases.verify(cartesian_case, testee, a, out=out, ref=ref(data))
+
+
+@gtx.field_operator
+def _scalar_same_local(a: cases.IFloatField, s: float64) -> cases.IFloatField:
+    t = s * 3.0
+    return a * (_nested_local_named_like_local_of_caller(t + 1.0) - t * t)
+
+
+def test_locals_of_function_called_with_scalar(cartesian_case):
+    cases.verify_with_default_data(
+        cartesian_case,
+        _scalar_same_local,
+        ref=lambda a, s: a * (_nested_local_ref(3 * s + 1) - (3 * s) ** 2),
+    )
+
+
+@gtx.field_operator
+def _is_large(y: float64, z: float64) -> bool:
+    t = z * 2.0
+    return y * y + t * t > 30.0
+
+
+@gtx.field_operator
+def _condition_same_local(a: cases.IFloatField, x: float64, z: float64) -> cases.IFloatField:
+    t = x + 3.0
+    return (a if _is_large(t + 1.0, z) else a * 2.0) * t
+
+
+@pytest.mark.parametrize("x, z", [(3.0, 1.0), (0.5, 0.5), (0.5, 4.0), (2.0, -1.0)])
+def test_locals_of_function_called_in_condition(cartesian_case, x, z):
+    a = cases.allocate(cartesian_case, _condition_same_local, "a")()
+    out = cases.allocate(cartesian_case, _condition_same_local, cases.RETURN)()
+    factor = (1.0 if (x + 4.0) ** 2 + (2.0 * z) ** 2 > 30.0 else 2.0) * (x + 3.0)
+
+    cases.verify(cartesian_case, _condition_same_local, a, x, z, out=out, ref=a.asnumpy() * factor)
