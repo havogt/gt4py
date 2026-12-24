@@ -13,7 +13,6 @@ import functools
 from collections.abc import Callable
 from typing import Any, Optional, TypeVar, Union
 
-from gt4py import eve
 from gt4py.eve import concepts
 from gt4py.next import common, visitors
 from gt4py.next.iterator import builtins, ir as itir
@@ -210,17 +209,16 @@ def _type_synthesizer_from_function_type(fun_type: ts.FunctionType):
     )
 
 
-class SanitizeTypes(visitors.ImmutableLeafSharingTranslator, eve.VisitorWithSymbolTableTrait):
+class SanitizeTypes(visitors.ImmutableLeafSharingTranslator):
     PRESERVED_ANNEX_ATTRS = ("domain",)
 
-    def visit_Node(self, node: itir.Node, *, symtable: dict[str, itir.Node]) -> itir.Node:
+    def visit_Node(self, node: itir.Node) -> itir.Node:
         node = self.generic_visit(node)
         # We only want to sanitize types that have been inferred previously such that we don't run
-        # into errors because a node has been reused in a pass, but has changed type. Undeclared
-        # symbols however only occur when visiting a subtree (e.g. in testing). Their types
-        # can be injected by populating their type attribute, which we want to preserve here.
-        is_undeclared_symbol = isinstance(node, itir.SymRef) and node.id not in symtable
-        if not is_undeclared_symbol and not isinstance(node, (itir.Literal, itir.Sym)):
+        # into errors because a node has been reused in a pass, but has changed type. The type of
+        # a `SymRef` is preserved, as this is how the type of an undeclared symbol is given when
+        # visiting a subtree (e.g. in testing).
+        if not isinstance(node, (itir.SymRef, itir.Literal, itir.Sym)):
             node.type = None
         return node
 
