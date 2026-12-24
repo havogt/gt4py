@@ -220,6 +220,12 @@ class SanitizeTypes(visitors.ImmutableLeafSharingTranslator):
         # visiting a subtree (e.g. in testing).
         if not isinstance(node, (itir.SymRef, itir.Literal, itir.Sym)):
             node.type = None
+        # The type of a lambda parameter always follows from the argument. The previous one can be
+        # outdated even if the argument is the same: the position dimensions of an iterator depend
+        # on where it is dereferenced, which changes when dead code is removed.
+        if isinstance(node, itir.Lambda):
+            for param in node.params:
+                param.type = None
         return node
 
 

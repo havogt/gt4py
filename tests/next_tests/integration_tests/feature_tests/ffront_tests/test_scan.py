@@ -162,6 +162,26 @@ def test_scan_unused_parameter(cartesian_case):
 
 
 @pytest.mark.uses_scan
+@pytest.mark.uses_scan_in_field_operator
+def test_unused_scan_with_unused_parameter(cartesian_case):
+    @gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+    def testee_scan(state: float, unused: float) -> float:
+        return state
+
+    @gtx.field_operator
+    def scan_and_input(
+        a: cases.IKFloatField, b: cases.IKFloatField
+    ) -> tuple[cases.IKFloatField, cases.IKFloatField]:
+        return testee_scan(a), b
+
+    @gtx.field_operator
+    def testee(a: cases.IKFloatField, b: cases.IKFloatField) -> cases.IKFloatField:
+        return scan_and_input(a, b)[1]
+
+    cases.verify_with_default_data(cartesian_case, testee, ref=lambda a, b: b)
+
+
+@pytest.mark.uses_scan
 def test_scans_on_different_axes_in_program(cartesian_case):
     @gtx.scan_operator(axis=KDim, forward=True, init=0.0)
     def scan_k(state: float, inp: float) -> float:
