@@ -327,3 +327,20 @@ def test_linear_in_nesting_depth(monkeypatch, factory):
         return visits
 
     assert count(40) < 2.2 * count(20)
+
+
+def test_param_named_like_builtin_is_renamed():
+    # `cast_` is a builtin, too
+    testee = im.lambda_("log", "cast_", "a")(im.call("f")("log", "cast_", "a", "log_"))
+    expected = im.lambda_("log__", "cast__", "a")(im.call("f")("log__", "cast__", "a", "log_"))
+    assert inline_and_fold(testee) == expected
+    assert inline_and_fold(expected) is expected
+
+
+def test_let_param_named_like_builtin_is_renamed():
+    testee = im.let("log", im.call("f")("x"))(im.plus("log", im.call("log")(im.plus("log", 1))))
+    # the callee is the parameter, not the builtin
+    expected = im.let("log_", im.call("f")("x"))(
+        im.plus("log_", im.call("log_")(im.plus("log_", 1)))
+    )
+    assert inline_and_fold(testee) == expected

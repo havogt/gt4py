@@ -373,3 +373,72 @@ def test_scan_operator_argument_names(cartesian_case, testee):
     out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
 
     cases.verify(cartesian_case, testee, *fields, out=out, ref=ref)
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_param_named_like_builtin(state: float64, log: float64) -> float64:
+    t = log + log
+    return state + t * t * log
+
+
+@gtx.field_operator
+def _param_named_like_builtin(a: cases.IKFloatField, b: cases.IKFloatField) -> cases.IKFloatField:
+    return _scan_param_named_like_builtin(a * b)
+
+
+# `cast_` is the name of a builtin of the iterator IR
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_param_named_cast(state: float64, cast: float64) -> float64:
+    cast = cast + cast
+    return state + cast * cast * cast / 4.0
+
+
+@gtx.field_operator
+def _params_named_cast(cast: cases.IKFloatField, b: cases.IKFloatField) -> cases.IKFloatField:
+    return _scan_param_named_cast(cast * b) * 2.0
+
+
+@pytest.mark.uses_scan
+@pytest.mark.parametrize("testee", [_param_named_like_builtin, _params_named_cast])
+def test_scan_operator_parameter_named_like_builtin_used_repeatedly(cartesian_case, testee):
+    a, b = np.arange(24.0).reshape(2, 3, 4)
+    ref = np.cumsum(4.0 * (a * b) ** 3, axis=1)
+    fields = (gtx.as_field([IDim, KDim], f, allocator=cartesian_case.allocator) for f in (a, b))
+    out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
+
+    cases.verify(cartesian_case, testee, *fields, out=out, ref=ref)
+
+
+@gtx.field_operator
+def _shift_param_named_like_builtin(
+    log: cases.IFloatField, b: cases.IFloatField
+) -> cases.IFloatField:
+    return log(IDim + 1) * log + b * b
+
+
+@gtx.field_operator
+def _field_operator_param_named_like_builtin(
+    a: cases.IFloatField, b: cases.IFloatField
+) -> cases.IFloatField:
+    return _shift_param_named_like_builtin(a * b, b)
+
+
+@pytest.mark.uses_cartesian_shift
+def test_field_operator_parameter_named_like_builtin(cartesian_case):
+    a = cases.allocate(
+        cartesian_case, _field_operator_param_named_like_builtin, "a", extend={IDim: (0, 1)}
+    )()
+    b = cases.allocate(
+        cartesian_case, _field_operator_param_named_like_builtin, "b", extend={IDim: (0, 1)}
+    )()
+    out = cases.allocate(cartesian_case, _field_operator_param_named_like_builtin, cases.RETURN)()
+    ab = a.asnumpy() * b.asnumpy()
+
+    cases.verify(
+        cartesian_case,
+        _field_operator_param_named_like_builtin,
+        a,
+        b,
+        out=out,
+        ref=ab[1:] * ab[:-1] + b.asnumpy()[:-1] ** 2,
+    )

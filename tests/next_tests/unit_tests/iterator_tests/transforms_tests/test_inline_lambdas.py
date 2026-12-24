@@ -164,3 +164,14 @@ def test_renamed_inner_param_does_not_capture_name_in_body():
     # `y` is renamed to not capture the argument
     testee = im.let("x", "y")(im.lambda_("y")(im.call("f")("x", "y", "y_")))
     assert inline_lambda(testee) == im.lambda_("y__")(im.call("f")("y", "y__", "y_"))
+
+
+def test_renamed_param_is_not_a_builtin():
+    # `cast_` is a builtin
+    testee = im.let("x", "cast")(im.lambda_("cast")(im.plus("x", "cast")))
+    assert inline_lambda(testee) == im.lambda_("cast__")(im.plus("cast", "cast__"))
+
+
+def test_opcount_preserving_param_named_like_builtin():
+    testee = im.let("log", im.plus("x", 1))(im.multiplies_("log", "log"))
+    assert inline_lambda(testee, opcount_preserving=True) == testee
