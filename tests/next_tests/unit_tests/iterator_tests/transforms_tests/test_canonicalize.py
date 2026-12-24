@@ -158,6 +158,7 @@ PROGRAMS = {
     "domain_as_function_argument": im.let(
         "f", im.lambda_("d", "x")(plus(scan("d")("x"), scan("d")("x")))
     )(im.call("f")(domain(0, 9), "a")),
+    "domain_in_tuple": scan(im.tuple_get(0, im.make_tuple(k_domain(0, 9), k_domain(1, 9))))("a"),
     "dynamic_read": read_at(increment("a"), "off"),
     "two_dynamic_reads": im.let("c", times("a", "b"))(
         plus(read_at("c", "off"), read_at("c", im.op_as_fieldop("plus")("off", 1)))
@@ -255,6 +256,37 @@ def test_producer_of_two_dynamic_reads_has_domain(shared):
         actual.pre_walk_values().filter(lambda node: cpm.is_ref_to(node, "multiplies")).to_list()
     )
     assert len(multiplications) == 2
+
+
+def test_other_reads_of_dynamically_read_value_are_not_altered():
+    testee = im.let("c", times("a", "b"))(plus(read_at("c", "off"), plus("c", shift_k("c"))))
+
+    (let,) = [
+        node
+        for node in run(program(testee)).pre_walk_values().if_isinstance(itir.FunCall)
+        if cpm.is_let(node) and cpm.is_applied_as_fieldop(node.args[0])
+    ]
+    assert let.args[0].fun.args[0] == times("a", "b").fun.args[0]
+
+
+def test_chain_of_shared_dynamically_read_values_grows_linearly():
+    def size(length: int) -> int:
+        testee = plus(read_at(f"c{length}", "off"), f"c{length}")
+        for i in reversed(range(length)):
+            testee = im.let(f"c{i + 1}", plus(f"c{i}", times("b", f"c{i}")))(testee)
+        testee = im.let("c0", plus("a", "b"))(testee)
+        return len(run(program(testee)).pre_walk_values().if_isinstance(itir.Node).to_list())
+
+    sizes = [size(length) for length in (2, 4, 6)]
+
+    assert sizes[2] - sizes[1] == sizes[1] - sizes[0]
+
+
+def test_conditional_scan_domain_raises():
+    domain_ = im.if_(im.less("n", 3), k_domain(0, 9), k_domain(1, 9))
+
+    with pytest.raises(ValueError, match="domain of a scan must be a call"):
+        run(program(scan(domain_)("a")))
 
 
 def test_dynamically_read_scan_keeps_its_name():

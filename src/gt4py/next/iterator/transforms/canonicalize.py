@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Iterator
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, TypeVar
 
 from gt4py import eve
 from gt4py.next import common, utils, visitors
 from gt4py.next.iterator import ir as itir
-from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm
+from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, ir_makers as im
 from gt4py.next.iterator.transforms import (
     concat_where,
     conditions,
@@ -38,6 +38,8 @@ from gt4py.next.iterator.transforms import (
 )
 from gt4py.next.iterator.type_system import inference as type_inference
 
+
+_T = TypeVar("_T", bound=itir.Node)
 
 #: Rewrites a program without domains (except those kept by `drop_domains`) into another one.
 _Group: TypeAlias = Callable[[itir.Program], itir.Program]
@@ -86,15 +88,16 @@ def canonicalize(
         def inline_reads(program: itir.Program) -> itir.Program:
             if not any(_computed_dynamic_reads(program)):
                 return program
-            return inline_dynamic_shifts.InlineDynamicShifts.apply(
+            return _InlineDynamicReads.apply(
                 type_inference.infer(program, offset_provider_type=offset_provider_type),
                 offset_provider_type=offset_provider_type,
                 uids=uids,
             )
 
-        program = inline_reads(_InlineDynamicallyReadNames.apply(program))
         _, inferred = _loop(
-            drop_domains.drop_domains(program, offset_provider_type=offset_provider_type),
+            drop_domains.drop_domains(
+                inline_reads(program), offset_provider_type=offset_provider_type
+            ),
             {**groups, "inline_dynamic_shifts": inline_reads},
             offset_provider=offset_provider,
             symbolic_domain_sizes=symbolic_domain_sizes,
@@ -176,13 +179,14 @@ def _settle(program: itir.Program, groups: dict[str, _Group]) -> itir.Program:
     )
 
 
-def _dynamically_read_args(program: itir.Program) -> Iterator[itir.Expr]:
-    for node in program.pre_walk_values().if_isinstance(itir.FunCall):
-        if cpm.is_applied_as_fieldop(node):
-            shifts = trace_shifts.trace_stencil(node.fun.args[0], num_args=len(node.args))
-            for arg, arg_shifts in zip(node.args, shifts, strict=True):
-                if any(trace_shifts.Sentinel.VALUE in shift for shift in arg_shifts):
-                    yield arg
+def _dynamic_args(node: itir.Expr) -> list[bool]:
+    """For each argument of an applied `as_fieldop`, whether it is read through a dynamic shift."""
+    if not cpm.is_applied_as_fieldop(node):
+        return []
+    shifts = trace_shifts.trace_stencil(node.fun.args[0], num_args=len(node.args))
+    return [
+        any(trace_shifts.Sentinel.VALUE in shift for shift in arg_shifts) for arg_shifts in shifts
+    ]
 
 
 def _computed_dynamic_reads(program: itir.Program) -> Iterator[itir.Expr]:
@@ -191,47 +195,93 @@ def _computed_dynamic_reads(program: itir.Program) -> Iterator[itir.Expr]:
     for node in program.pre_walk_values().if_isinstance(itir.FunCall):
         if cpm.is_let(node):
             fields -= {param.id for param in node.fun.params}  # possibly shadowed
-    for arg in _dynamically_read_args(program):
-        if not (isinstance(arg, itir.SymRef) and arg.id in fields):
-            yield arg
+    for node in program.pre_walk_values().if_isinstance(itir.FunCall):
+        for arg, is_dynamic in zip(node.args, _dynamic_args(node)):
+            if is_dynamic and not (isinstance(arg, itir.SymRef) and arg.id in fields):
+                yield arg
 
 
 @dataclasses.dataclass
-class _InlineDynamicallyReadNames(
-    eve.PreserveLocationVisitor, visitors.ImmutableLeafSharingTranslator
-):
+class _RenameDynamicReads(eve.PreserveLocationVisitor, visitors.ImmutableLeafSharingTranslator):
+    """Rename the references in arguments that are read through a dynamic shift."""
+
+    #: Names that were found.
+    found: set[str] = dataclasses.field(default_factory=set)
+
+    def visit_FunCall(self, node: itir.FunCall, *, names: dict[str, str]) -> itir.FunCall:
+        new_node = self.generic_visit(node, names=names)
+        if not any(is_dynamic := _dynamic_args(node)):
+            return new_node
+        args = []
+        for arg, new_arg, dynamic in zip(node.args, new_node.args, is_dynamic, strict=True):
+            refs = {str(ref) for ref in symbol_ref_utils.collect_symbol_refs(arg)} & names.keys()
+            if dynamic and refs:
+                self.found |= refs
+                new_arg = inline_lambdas.rename_symbols(arg, {ref: names[ref] for ref in refs})
+            args.append(new_arg)
+        return itir.FunCall(fun=new_node.fun, args=args)
+
+    def visit_Lambda(self, node: itir.Lambda, *, names: dict[str, str]) -> itir.Lambda:
+        params = {param.id for param in node.params}
+        return self.generic_visit(
+            node, names={old: new for old, new in names.items() if old not in params}
+        )
+
+
+@dataclasses.dataclass(kw_only=True)
+class _InlineDynamicReads(eve.PreserveLocationVisitor, visitors.ImmutableLeafSharingTranslator):
     """
-    Inline let-bound values that are read through a dynamic shift, regardless of their other uses.
+    Fuse computed values that are read through a dynamic shift into the reader.
 
         let c = a + b in c + as_fieldop(λ(it, o) → ·⟪Koff, ·o⟫(it))(c, off)
-        →  (a + b) + as_fieldop(λ(it, o) → ·⟪Koff, ·o⟫(it))(a + b, off)
+        →  let c = a + b in c + as_fieldop(λ(a, b, o) → ·⟪Koff, ·o⟫(a) + ·⟪Koff, ·o⟫(b))(a, b, off)
 
-    Values containing a scan or a `concat_where` can not be fused into the reader and are kept.
+    The value is not altered where it is read in another way. Values containing a scan or a
+    `concat_where` can not be fused into the reader and keep their name.
     """
 
-    #: Symbols read through a dynamic shift, possibly through an inlined value.
-    refs: set[str]
+    offset_provider_type: common.OffsetProviderType
+    uids: utils.IDGeneratorPool
 
     @classmethod
-    def apply(cls, program: itir.Program) -> itir.Program:
-        refs = set(symbol_ref_utils.collect_symbol_refs(list(_dynamically_read_args(program))))
-        return cls(refs=refs).visit(program)
+    def apply(
+        cls,
+        program: itir.Program,
+        *,
+        offset_provider_type: common.OffsetProviderType,
+        uids: utils.IDGeneratorPool,
+    ) -> itir.Program:
+        self = cls(offset_provider_type=offset_provider_type, uids=uids)
+        return self.visit(self._fuse(program))
+
+    def _fuse(self, node: _T) -> _T:
+        return inline_dynamic_shifts.InlineDynamicShifts(
+            offset_provider_type=self.offset_provider_type, uids=self.uids
+        ).visit(node)
 
     def visit_FunCall(self, node: itir.FunCall) -> itir.Expr:
-        # Post-order, so that names in an inlined value are seen by the enclosing `let`s.
+        # Post-order: once a value is fused, the names it refers to are read by the fused stencil.
+        # Fusing one value at a time merges equal arguments, inlining all of them first would let
+        # the term grow exponentially.
         node = self.generic_visit(node)
         if not cpm.is_let(node):
             return node
-        eligible = [
-            param.id in self.refs
-            and not any(
+        names = {
+            str(param.id): next(self.uids["_dyn"])
+            for param, arg in zip(node.fun.params, node.args, strict=True)
+            if not any(
                 cpm.is_call_to(expr, ("scan", "concat_where")) for expr in arg.pre_walk_values()
             )
-            for param, arg in zip(node.fun.params, node.args, strict=True)
-        ]
-        if not any(eligible):
+        }
+        rename = _RenameDynamicReads()
+        body = rename.visit(node.fun.expr, names=names)
+        if not rename.found:
             return node
-        for arg, is_eligible in zip(node.args, eligible, strict=True):
-            if is_eligible:
-                self.refs.update(symbol_ref_utils.collect_symbol_refs(arg))
-        return inline_lambdas.inline_lambda(node, eligible_params=eligible)
+        copies = [
+            (itir.Sym(id=names[param.id], type=param.type), arg)
+            for param, arg in zip(node.fun.params, node.args, strict=True)
+            if param.id in rename.found
+        ]
+        let = im.let(*zip(node.fun.params, node.args, strict=True), *copies)(body)
+        is_copy = [False] * len(node.args) + [True] * len(copies)
+        return self._fuse(inline_lambdas.inline_lambda(let, eligible_params=is_copy))
