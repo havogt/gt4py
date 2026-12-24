@@ -142,20 +142,74 @@ def test_let_arguments_are_extracted_before_let_body() -> None:
     assert original.expr == second.target
 
 
-def test_enclosing_lets_include_only_transitive_dependencies() -> None:
-    testee = im.let("unused", "b")(
+def test_only_needed_values_are_stored() -> None:
+    owned_cell = im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, 4)})
+    add = im.as_fieldop(im.lambda_("p", "q")(im.plus(im.deref("p"), im.deref("q"))))
+    testee = im.let("other", im.as_fieldop("deref")("b"))(
         im.let("x", "a")(
-            im.let("y", im.as_fieldop("deref")("x"))(im.halo_exchange("y", [("C2E",)]))
+            im.let("y", im.as_fieldop("deref")("x"))(
+                add(im.halo_exchange("y", [("C2E",)]), "other")
+            )
         )
     )
     result = _extract(_program(testee, {"a": CELL_FIELD, "b": CELL_FIELD}))
 
-    exchange = result.body[0].expr
-    owned_cell = im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, 4)})
-    arg = im.let("x", "a")(im.let("y", im.as_fieldop("deref", owned_cell)("x"))("y"))
-    assert exchange == im.halo_exchange(arg, [("C2E",)])
-    assert "unused" not in str(exchange)
-    assert len(result.declarations) == 1
+    value, exchange, original = result.body
+    assert value.expr == im.let("x", "a")(im.as_fieldop("deref", owned_cell)("x"))
+    assert value.domain == owned_cell
+    assert exchange.expr == im.halo_exchange(im.let("y", value.target)("y"), [("C2E",)])
+    assert cpm.is_let(original.expr)
+    assert original.expr.fun.expr.args == [exchange.target, im.ref("other")]
+    assert len(result.declarations) == 2
+
+
+def test_value_read_by_exchange_and_body_is_computed_once() -> None:
+    value = im.as_fieldop("deref")("a")
+    testee = im.let("x", value)(
+        im.as_fieldop(im.lambda_("p", "q")(im.plus(im.deref("p"), im.deref("q"))))(
+            "x", im.halo_exchange("x", [("C2E",)])
+        )
+    )
+    result = _extract(_program(testee, {"a": CELL_FIELD}))
+
+    stored, exchange, original = result.body
+    assert cpm.is_applied_as_fieldop(stored.expr)
+    assert domain_utils.SymbolicDomain.from_expr(stored.domain) == _domain(0, 4)
+    assert exchange.expr.args[0] == im.let("x", stored.target)("x")
+    assert original.expr.args[0] == stored.target
+
+
+def test_tuple_elements_are_stored_on_their_own_domains() -> None:
+    pair = im.make_tuple(im.as_fieldop("deref")("a"), im.as_fieldop("deref")("b"))
+    testee = im.let("t", pair)(
+        im.make_tuple(im.halo_exchange(im.tuple_get(0, "t"), [("C2E",)]), im.tuple_get(1, "t"))
+    )
+    result = _extract(
+        _program(
+            testee,
+            {"a": CELL_FIELD, "b": CELL_FIELD},
+            out_type=ts.TupleType(types=[CELL_FIELD, CELL_FIELD]),
+            domain=im.make_tuple(_domain().as_expr(), _domain().as_expr()),
+        )
+    )
+
+    domains = [domain_utils.SymbolicDomain.from_expr(stmt.domain) for stmt in result.body[:2]]
+    assert domains == [_domain(0, 4), _domain()]
+
+
+def test_tuple_computed_as_a_whole_with_different_domains_raises() -> None:
+    pair = lambda: im.make_tuple(im.as_fieldop("deref")("a"), im.as_fieldop("deref")("b"))  # noqa: E731
+    testee = im.let("t", im.if_("flag", pair(), pair()))(
+        im.make_tuple(im.halo_exchange(im.tuple_get(0, "t"), [("C2E",)]), im.tuple_get(1, "t"))
+    )
+    program = _program(
+        testee,
+        {"a": CELL_FIELD, "b": CELL_FIELD, "flag": ts.ScalarType(kind=ts.ScalarKind.BOOL)},
+        out_type=ts.TupleType(types=[CELL_FIELD, CELL_FIELD]),
+        domain=im.make_tuple(_domain().as_expr(), _domain().as_expr()),
+    )
+    with pytest.raises(NotImplementedError, match="different domains"):
+        _extract(program)
 
 
 def test_enclosing_lets_respect_shadowing() -> None:

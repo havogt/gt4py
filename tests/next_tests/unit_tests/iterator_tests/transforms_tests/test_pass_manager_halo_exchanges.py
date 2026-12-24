@@ -350,7 +350,7 @@ def test_value_only_read_by_exchanges(extract_temporaries: bool) -> None:
 
 
 @pytest.mark.parametrize("extract_temporaries", [False, True])
-def test_copies_of_a_scan_start_at_the_same_level(extract_temporaries: bool) -> None:
+def test_scan_read_by_exchange_and_output_is_computed_once(extract_temporaries: bool) -> None:
     scan = im.as_fieldop(im.scan(im.lambda_("s", "x")(im.plus("s", im.deref("x"))), True, 0.0, K))(
         "a"
     )
@@ -376,10 +376,77 @@ def test_copies_of_a_scan_start_at_the_same_level(extract_temporaries: bool) -> 
     )
     result = _run_driver("common", testee, _halo(), extract_temporaries)
     assert _exchanges(result)
-    scan_domains = [
-        domain_utils.SymbolicDomain.from_expr(node.fun.args[1]).ranges[K]
+    scans = [
+        node
         for node in result.pre_walk_values().if_isinstance(itir.FunCall)
         if cpm.is_applied_as_fieldop(node) and cpm.is_call_to(node.fun.args[0], "scan")
     ]
-    assert len(scan_domains) >= 2
-    assert set(map(str, scan_domains)) == {str(scan_domains[0])}
+    assert len(scans) == 1
+
+
+def _assert_stencils_write_exactly_their_targets(
+    stmt: itir.Stmt, declarations: dict[str, itir.Expr]
+) -> int:
+    """Compare the domains of stencil, statement and temporary, return the number of stencils."""
+    if isinstance(stmt, itir.IfStmt):
+        return sum(
+            _assert_stencils_write_exactly_their_targets(s, declarations)
+            for s in (*stmt.true_branch, *stmt.false_branch)
+        )
+    assert isinstance(stmt, itir.SetAt)
+
+    def elements(expr: itir.Expr, n: int) -> list[itir.Expr]:
+        return expr.args if cpm.is_call_to(expr, "make_tuple") else [expr] * n
+
+    exprs = elements(stmt.expr, 1)
+    stencils = 0
+    for expr, domain, target in zip(
+        exprs, elements(stmt.domain, len(exprs)), elements(stmt.target, len(exprs)), strict=True
+    ):
+        if cpm.is_applied_as_fieldop(expr):
+            stencils += 1
+            assert expr.fun.args[1] == domain
+            if isinstance(target, itir.SymRef) and target.id in declarations:
+                assert expr.fun.args[1] == declarations[target.id]
+    return stencils
+
+
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+@pytest.mark.parametrize("kind", ["computed", "if"])
+def test_value_read_on_more_levels_by_an_exchange_is_written_on_its_domain(
+    kind: str, extract_temporaries: bool
+) -> None:
+    field_type = ts.FieldType(dims=[Edge, K], dtype=float64)
+    value = _stencil(1.0, None)("a")
+    if kind == "if":
+        value = im.if_("flag", value, _stencil(2.0, None)("a"))
+    next_level = im.as_fieldop(
+        im.lambda_("x")(im.deref(im.shift(im.cartesian_offset(K, K), 1)("x")))
+    )("v")
+    testee = itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[
+            im.sym("a", field_type),
+            im.sym("flag", ts.ScalarType(kind=ts.ScalarKind.BOOL)),
+            im.sym("out", ts.TupleType(types=[field_type, field_type])),
+        ],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=im.let("v", value)(
+                    im.make_tuple("v", _stencil(2.0, "E2C")(_stencil(1.0, "C2E")(next_level)))
+                ),
+                domain=im.make_tuple(
+                    *[im.domain(common.GridType.UNSTRUCTURED, {Edge: (0, 4), K: (0, 4)})] * 2
+                ),
+                target=im.ref("out"),
+            )
+        ],
+    )
+    result = _run_driver("common", testee, _halo(), extract_temporaries)
+    assert _exchanges(result)
+    declarations = {str(tmp.id): tmp.domain for tmp in result.declarations}
+    assert sum(
+        _assert_stencils_write_exactly_their_targets(stmt, declarations) for stmt in result.body
+    )

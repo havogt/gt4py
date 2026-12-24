@@ -23,55 +23,52 @@ from gt4py.next.iterator.type_system import inference as type_inference
 from gt4py.next.type_system import type_info, type_specifications as ts
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass
 class _Binding:
-    name: str
+    """A `let`-bound value and the bindings visible in it."""
+
     value: itir.Expr
-    group: int
-    dependencies: frozenset[int]
+    scope: dict[str, _Binding]
+    stored: bool = False
 
 
-def _direct_dependencies(expr: itir.Expr, bindings: tuple[_Binding, ...]) -> frozenset[int]:
-    visible = {binding.name: i for i, binding in enumerate(bindings)}
-    return frozenset(
-        visible[name] for name in symbol_ref_utils.collect_symbol_refs(expr) if name in visible
-    )
+def _is_trivial(expr: itir.Expr) -> bool:
+    if cpm.is_call_to(expr, "make_tuple"):
+        return all(_is_trivial(arg) for arg in expr.args)
+    if cpm.is_call_to(expr, "tuple_get"):
+        return _is_trivial(expr.args[1])
+    return isinstance(expr, (itir.SymRef, itir.Literal))
 
 
-def _enclosing_lets(expr: itir.Expr, bindings: tuple[_Binding, ...]) -> itir.Expr:
-    required = set(_direct_dependencies(expr, bindings))
-    pending = set(required)
-    while pending:
-        index = pending.pop()
-        new = bindings[index].dependencies - required
-        required.update(new)
-        pending.update(new)
-
-    groups: list[tuple[int, list[tuple[str, itir.Expr]]]] = []
-    for i, binding in enumerate(bindings):
-        if i not in required:
-            continue
-        if not groups or groups[-1][0] != binding.group:
-            groups.append((binding.group, []))
-        groups[-1][1].append((binding.name, binding.value))
-
-    domain = expr.annex.domain
-    for _, group_bindings in reversed(groups):
-        expr = im.let(*group_bindings)(expr)
-        expr.annex.domain = domain
-    return expr
+def _has_field(type_: ts.TypeSpec) -> bool:
+    return any(isinstance(el, ts.FieldType) for el in type_info.primitive_constituents(type_))
 
 
-def _exchange_domain(exchange: itir.FunCall) -> domain_utils.SymbolicDomain:
-    accesses = next_utils.flatten_nested_tuple((exchange.annex.domain,))
+def _read_domains(expr: itir.Expr) -> list[domain_utils.SymbolicDomain]:
+    accesses = next_utils.flatten_nested_tuple((expr.annex.domain,))
     if infer_domain.DomainAccessDescriptor.UNKNOWN in accesses:
         raise NotImplementedError(
             "Cannot extract a halo exchange with an unknown domain caused by a dynamic offset."
         )
-    domains = [access for access in accesses if access != infer_domain.DomainAccessDescriptor.NEVER]
-    assert domains
-    assert all(isinstance(domain, domain_utils.SymbolicDomain) for domain in domains)
-    return domain_utils.domain_union(*domains)
+    # ordered set for reproducibility
+    return list(
+        dict.fromkeys(
+            access for access in accesses if isinstance(access, domain_utils.SymbolicDomain)
+        )
+    )
+
+
+def _value_domain(value: itir.Expr) -> domain_utils.SymbolicDomain:
+    if cpm.is_applied_as_fieldop(value):
+        assert isinstance(value.fun, itir.FunCall)
+        if len(value.fun.args) == 2:
+            return domain_utils.SymbolicDomain.from_expr(value.fun.args[1])
+    domains = _read_domains(value)
+    if len(domains) != 1:
+        raise NotImplementedError(
+            "Cannot store a tuple needed by a halo exchange whose elements have different domains."
+        )
+    return domains[0]
 
 
 @dataclasses.dataclass
@@ -81,74 +78,102 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
     uids: next_utils.IDGeneratorPool
     declarations: list[itir.Temporary]
     statements: list[itir.SetAt] = dataclasses.field(default_factory=list)
-    next_group: int = 0
+
+    def _store(
+        self, expr: itir.Expr, type_: ts.TypeSpec, domain: domain_utils.SymbolicDomain
+    ) -> itir.Expr:
+        """Add a statement that writes `expr` to new temporaries and return these."""
+
+        def declare(leaf: ts.TypeSpec) -> itir.Expr:
+            name = next(self.uids["__tmp"])
+            self.declarations.append(
+                itir.Temporary(
+                    id=name, domain=domain.as_expr(), dtype=type_info.extract_dtype(leaf)
+                )
+            )
+            return im.ref(name, leaf, annex={"domain": domain})
+
+        target: itir.Expr = type_info.tree_map_type(
+            declare, result_collection_constructor=lambda _, elements: im.make_tuple(*elements)
+        )(type_)
+        self.statements.append(itir.SetAt(expr=expr, domain=domain.as_expr(), target=target))
+        return target
+
+    def _store_value(self, value: itir.Expr, scope: dict[str, _Binding]) -> itir.Expr:
+        assert isinstance(value.type, ts.TypeSpec)
+        if _is_trivial(value) or not _has_field(value.type):
+            return value
+        if cpm.is_call_to(value, "make_tuple"):
+            result = im.make_tuple(*(self._store_value(arg, scope) for arg in value.args))
+            result.type = value.type
+            result.annex.domain = value.annex.domain
+            return result
+        if not _read_domains(value):
+            return value
+        return self._store(self._close(value, scope), value.type, _value_domain(value))
+
+    def _close(self, expr: itir.Expr, scope: dict[str, _Binding]) -> itir.Expr:
+        """Bind the symbols of `scope` that `expr` reads, with all computed fields stored."""
+        refs = symbol_ref_utils.collect_symbol_refs(expr)
+        args = []
+        for name, binding in scope.items():
+            if name not in refs:
+                continue
+            if not binding.stored:
+                binding.value = self._store_value(binding.value, binding.scope)
+                binding.stored = True
+            args.append((name, self._close(binding.value, binding.scope)))
+        if not args:
+            return expr
+        result = im.let(*args)(expr)
+        if hasattr(expr.annex, "domain"):
+            result.annex.domain = expr.annex.domain
+        return result
 
     def visit_Lambda(
-        self, node: itir.Lambda, *, bindings: tuple[_Binding, ...], **kwargs
+        self, node: itir.Lambda, *, scope: dict[str, _Binding], **kwargs
     ) -> itir.Lambda:
         params = {str(param.id) for param in node.params}
-        visible = tuple(binding for binding in bindings if binding.name not in params)
-        return self.generic_visit(node, bindings=visible, **kwargs)
+        visible = {name: binding for name, binding in scope.items() if name not in params}
+        return self.generic_visit(node, scope=visible, **kwargs)
 
     def visit_FunCall(
-        self, node: itir.FunCall, *, bindings: tuple[_Binding, ...], **kwargs
+        self, node: itir.FunCall, *, scope: dict[str, _Binding], **kwargs
     ) -> itir.Expr:
+        type_ = node.type
+        if cpm.is_applied_as_fieldop(node):
+            # stencils do not contain exchanges
+            new_node = im.call(node.fun)(*self.visit(node.args, scope=scope, **kwargs))
+            new_node.type = type_
+            return new_node
         if cpm.is_let(node):
             assert isinstance(node.fun, itir.Lambda)
-            args = [self.visit(arg, bindings=bindings, **kwargs) for arg in node.args]
-            group = self.next_group
-            self.next_group += 1
-            new_bindings = tuple(
-                _Binding(
-                    str(param.id),
-                    arg,
-                    group,
-                    _direct_dependencies(arg, bindings),
-                )
-                for param, arg in zip(node.fun.params, args, strict=True)
-            )
-            body = self.visit(node.fun.expr, bindings=(*bindings, *new_bindings), **kwargs)
+            new_bindings = {
+                str(param.id): _Binding(self.visit(arg, scope=scope, **kwargs), scope)
+                for param, arg in zip(node.fun.params, node.args, strict=True)
+            }
+            body = self.visit(node.fun.expr, scope={**scope, **new_bindings}, **kwargs)
             # a value only read by extracted exchanges is not read in the body anymore
             refs = symbol_ref_utils.collect_symbol_refs(body)
-            used = [(b.name, b.value) for b in new_bindings if b.name in refs]
-            return im.let(*used)(body) if used else body
+            used = [(name, b.value) for name, b in new_bindings.items() if name in refs]
+            if not used:
+                return body
+            result = im.let(*used)(body)
+            result.type = type_
+            return result
 
-        type_ = node.type
-        node = self.generic_visit(node, bindings=bindings, **kwargs)
+        node = self.generic_visit(node, scope=scope, **kwargs)
         node.type = type_
         if not cpm.is_call_to(node, "halo_exchange"):
             return node
 
-        assert isinstance(node.type, ts.TypeSpec)
-        domain = _exchange_domain(node)
-        arg = _enclosing_lets(node.args[0], bindings)
-        exchange = im.call("halo_exchange")(arg, node.args[1])
+        assert isinstance(type_, ts.TypeSpec)
+        domains = _read_domains(node)
+        assert domains
+        exchange = im.call("halo_exchange")(self._close(node.args[0], scope), node.args[1])
+        domain = domain_utils.domain_union(*domains)
         exchange.annex.domain = domain
-
-        as_tuple = lambda _, elements: tuple(elements)  # noqa: E731
-        names = type_info.tree_map_type(
-            lambda _: next(self.uids["__tmp"]), result_collection_constructor=as_tuple
-        )(node.type)
-        dtypes = type_info.tree_map_type(
-            type_info.extract_dtype, result_collection_constructor=as_tuple
-        )(node.type)
-        types = type_info.tree_map_type(
-            lambda type_: type_, result_collection_constructor=as_tuple
-        )(node.type)
-        self.declarations.extend(
-            itir.Temporary(id=name, domain=domain.as_expr(), dtype=dtype)
-            for name, dtype in zip(
-                next_utils.flatten_nested_tuple((names,)),
-                next_utils.flatten_nested_tuple((dtypes,)),
-                strict=True,
-            )
-        )
-        target: itir.Expr = next_utils.tree_map(
-            lambda type_, name: im.ref(name, type_, annex={"domain": domain}),
-            result_collection_constructor=lambda _, elements: im.make_tuple(*elements),
-        )(types, names)  # type: ignore[assignment]
-        self.statements.append(itir.SetAt(expr=exchange, domain=domain.as_expr(), target=target))
-        return target
+        return self._store(exchange, type_, domain)
 
 
 def extract_halo_exchanges(
@@ -168,8 +193,15 @@ def extract_halo_exchanges(
     The statements are in the order of the exchanges in the expression, which does not depend on
     any domain. An exchange in a branch becomes unconditional.
 
-    Values bound by a `let` may be copied into several statements. All copies keep the inferred
-    domain, as the result of a scan depends on where it starts.
+    A computed field bound by a `let` that an exchange needs is stored in a temporary on its
+    inferred domain, and read from there everywhere::
+
+        let v = g(a) in f(v, halo_exchange(v, extent))  →  __tmp_0 @ V ← g(a)
+                                                           __tmp_1 @ D ← halo_exchange(__tmp_0, extent)
+                                                           out ← f(__tmp_0, __tmp_1)
+
+    It must not be computed again in each statement: the inferred domain covers all reads, not
+    those of one statement, and the result of a scan depends on where it starts.
 
     Args:
         program: A domain-inferred program consisting of `SetAt` statements.
@@ -177,7 +209,9 @@ def extract_halo_exchanges(
         uids: The generator for names of the temporaries.
 
     Raises:
-        NotImplementedError: If an exchanged value is read with a dynamic offset.
+        NotImplementedError: If an exchanged value or a value needed by an exchange is read with a
+            dynamic offset, or if such a value is a tuple computed as a whole, but not by a single
+            `as_fieldop`, whose elements are read on different domains.
     """
     program = type_inference.infer(program, offset_provider_type=offset_provider_type)
     declarations = program.declarations.copy()
@@ -185,7 +219,7 @@ def extract_halo_exchanges(
     for stmt in program.body:
         assert isinstance(stmt, itir.SetAt)
         extractor = _ExtractExpressions(uids=uids, declarations=declarations)
-        expr = extractor.visit(stmt.expr, bindings=())
+        expr = extractor.visit(stmt.expr, scope={})
         body += [*extractor.statements, stmt.copy(update={"expr": expr})]
     program = program.copy(update={"declarations": declarations, "body": body})
     return type_inference.infer(program, offset_provider_type=offset_provider_type)
