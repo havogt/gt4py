@@ -59,6 +59,28 @@ class HaloViolation:
     reason: str
 
 
+def _on_whole_chain(is_available: IsAvailable) -> IsAvailable:
+    """Require all points on the way to the end of a chain to be in the local halo, too."""
+
+    @functools.cache
+    def is_available_on_whole_chain(name: str | None, chain: Chain) -> bool:
+        return all(is_available(None, chain[:i]) for i in range(1, len(chain))) and is_available(
+            name, chain
+        )
+
+    return is_available_on_whole_chain
+
+
+def _unused_prefix(program: itir.Program, prefix: str) -> str:
+    """Prepend underscores to `prefix` until no symbol of the program starts with it."""
+    names = {
+        str(node.id) for node in program.pre_walk_values().if_isinstance(itir.Sym, itir.SymRef)
+    }
+    while any(name.startswith(prefix) for name in names):
+        prefix = f"_{prefix}"
+    return prefix
+
+
 def _is_horizontal(type_: ts.TypeSpec) -> bool:
     return any(
         dim.kind == common.DimensionKind.HORIZONTAL
@@ -339,6 +361,7 @@ class _PlacementSearch:
         return candidates[::-1]
 
 
+@dataclasses.dataclass(frozen=True)
 class _CanonicalizeStencilParams(eve.PreserveLocationVisitor, eve.NodeTranslator):
     """
     Name the parameters of stencils by position.
@@ -349,6 +372,8 @@ class _CanonicalizeStencilParams(eve.PreserveLocationVisitor, eve.NodeTranslator
     """
 
     PRESERVED_ANNEX_ATTRS = ("domain",)
+
+    prefix: str
 
     def visit_FunCall(self, node: itir.FunCall, **kwargs) -> itir.FunCall:
         if cpm.is_call_to(node, "as_fieldop"):
@@ -361,7 +386,7 @@ class _CanonicalizeStencilParams(eve.PreserveLocationVisitor, eve.NodeTranslator
     ) -> itir.Lambda:
         if names is None:
             return self.generic_visit(node)
-        params = [f"__stencil_arg{depth + i}" for i in range(len(node.params))]
+        params = [f"{self.prefix}{depth + i}" for i in range(len(node.params))]
         names = {**names, **{str(p.id): n for p, n in zip(node.params, params, strict=True)}}
         return im.lambda_(*params)(
             self.visit(node.expr, names=names, depth=depth + len(node.params))
@@ -444,7 +469,7 @@ def place_halo_exchanges(
         uids: The generator for names of extracted common subexpressions.
         is_available: Tells whether the points at the end of a chain are in the local halo of
             every rank and, if the name of an input is given, whether it is valid there. As values
-            are computed on all points along a chain, these must be in the local halo, too.
+            are computed on all points along a chain, it is also asked for the points on the way.
 
     Returns:
         The normalized program with the exchanges.
@@ -454,7 +479,7 @@ def place_halo_exchanges(
     """
     program = connectivity_chains.normalize_program(program, offset_provider_type, uids=uids)
     _check_no_horizontal_displacement(program, offset_provider_type)
-    program = _CanonicalizeStencilParams().visit(program)
+    program = _CanonicalizeStencilParams(_unused_prefix(program, "__stencil_arg")).visit(program)
     program = CommonSubexpressionElimination.apply(
         program, offset_provider_type=offset_provider_type, uids=uids
     )
@@ -462,7 +487,7 @@ def place_halo_exchanges(
     program = type_inference.infer(program, offset_provider_type=offset_provider_type)
 
     graph = _Graph.from_program(program, offset_provider_type)
-    extents = _PlacementSearch(graph, functools.cache(is_available)).run()
+    extents = _PlacementSearch(graph, _on_whole_chain(is_available)).run()
 
     exchanged = [(graph.values[i], extent) for i, extent in extents.items()]
     computed = {id(v.expr): extent for v, extent in exchanged if v.input_name is None}
@@ -496,6 +521,7 @@ class _LabelExchanges(eve.PreserveLocationVisitor, eve.NodeTranslator):
 
     PRESERVED_ANNEX_ATTRS = ("domain",)
 
+    prefix: str
     extents: dict[str, list[Chain]] = dataclasses.field(default_factory=dict)
 
     def visit_FunCall(self, node: itir.FunCall) -> itir.FunCall:
@@ -507,7 +533,7 @@ class _LabelExchanges(eve.PreserveLocationVisitor, eve.NodeTranslator):
             tuple(offset.value for offset in chain.args)
             for chain in node.args[1].args  # type: ignore[attr-defined]
         ]
-        return im.if_(True, itir.SymRef(id=f"__halo_exchange_{len(self.extents) - 1}"), node)
+        return im.if_(True, itir.SymRef(id=f"{self.prefix}{len(self.extents) - 1}"), node)
 
 
 def _horizontal_reads(accesses: connectivity_chains.Accesses, type_: ts.TypeSpec) -> list[Chain]:
@@ -541,8 +567,9 @@ def check_halo_validity(
         program, offset_provider_type, uids=utils.IDGeneratorPool()
     )
     _check_no_horizontal_displacement(program, offset_provider_type)
+    is_available = _on_whole_chain(is_available)
     assert isinstance(program.body[0], itir.SetAt)
-    labeler = _LabelExchanges()
+    labeler = _LabelExchanges(_unused_prefix(program, "__halo_exchange_"))
     accesses = connectivity_chains.trace_expr(
         labeler.visit(program.body[0].expr),
         frozenset({connectivity_chains.Access()}),
@@ -558,7 +585,7 @@ def check_halo_validity(
         if chain and not is_available(str(param.id), chain)
     ]
     for i, (label, extent) in enumerate(labeler.extents.items()):
-        reads = connectivity_chains.flatten(accesses.get(f"__halo_exchange_{i}", frozenset()))
+        reads = connectivity_chains.flatten(accesses.get(f"{labeler.prefix}{i}", frozenset()))
         violations += [
             HaloViolation(label, chain, "extent not in the local halo")
             for chain in extent
