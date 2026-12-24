@@ -14,7 +14,7 @@ from typing import Callable, Iterable, TypeVar, cast
 from gt4py._core import definitions as core_defs
 from gt4py.eve import utils as eve_utils
 from gt4py.next import common, visitors
-from gt4py.next.iterator import embedded, ir as itir
+from gt4py.next.iterator import builtins, embedded, ir as itir
 from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, ir_makers as im
 from gt4py.next.iterator.transforms import inline_lambdas
 from gt4py.next.type_system import type_specifications as ts
@@ -286,13 +286,18 @@ def copy_tree(node: _NodeT) -> _NodeT:
 def unique_symbol(sym: SymOrStr, reserved_names: Iterable[str]) -> SymOrStr:
     """
     Give a symbol and a list of reserved names return a unique symbol with similar or equal name.
+
+    The name of a builtin is never returned.
+
+    >>> unique_symbol("cast", ["cast"])
+    'cast__'
     """
     if isinstance(sym, itir.Sym):
         return im.sym(unique_symbol(sym.id, reserved_names), sym.type)  # type: ignore[return-value]  # mypy not smart enough
 
     assert isinstance(sym, str)
     name: str = sym
-    while name in reserved_names:
+    while name in reserved_names or name in builtins.BUILTINS:
         name = name + "_"
 
     return name

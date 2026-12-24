@@ -37,6 +37,7 @@ def inline_and_fold(node: _T) -> _T:
       the body of a lambda function that is called more than once and for arguments captured by a
       function that another function returns.
     - Constants are folded as in `ConstantFolding`.
+    - No parameter in the result has the name of a builtin.
 
     The input is not modified, but the result can share nodes with it. Expressions in the result have
     either the type they had in the input or, if they were folded, possibly none.
@@ -351,24 +352,29 @@ class _InlineAndFold(rewriting.UnchangedNodeTranslator):
         """
         Return `params` and the environment for the body of `node`, whose other parameters are bound.
 
-        Parameters that would capture a name in the substituted expressions are renamed.
+        Parameters that would capture a name in the substituted expressions are renamed, and so are
+        those with the name of a builtin.
         """
         env = env.update([param.id for param in params], bindings)
-        if env.free_names.isdisjoint(param.id for param in params):
+        # Later passes also handle parts of an expression, in which such a parameter would be free
+        # and hence be mistaken for the builtin.
+        clashes = {param.id for param in params if param.id in builtins.BUILTINS}
+        if not clashes and env.free_names.isdisjoint(param.id for param in params):
             return params, env
 
         body_names = self._uses.free_names(node.expr)
         substituted_names = frozenset[str]().union(
             *(env.bindings[name].free_names for name in body_names if name in env.bindings)
         )
-        if substituted_names.isdisjoint(param.id for param in params):
+        clashes.update(param.id for param in params if param.id in substituted_names)
+        if not clashes:
             return params, env
 
         reserved_names = {*body_names, *substituted_names, *(param.id for param in params)}
         new_params: list[itir.Sym] = []
         renamed: dict[str, _Binding] = {}
         for param in params:
-            if param.id in substituted_names:
+            if param.id in clashes:
                 new_name = ir_misc.unique_symbol(str(param.id), reserved_names)
                 reserved_names.add(new_name)
                 renamed[param.id] = _Binding(
