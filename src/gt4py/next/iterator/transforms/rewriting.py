@@ -40,7 +40,8 @@ class UnchangedNodeTranslator(visitors.ImmutableLeafSharingTranslator):
     `NodeTranslator` whose `generic_visit` returns the given node or list if no child changed.
 
     The result shares its unchanged parts with the input, hence neither of them may be modified in
-    place as long as the other one is used. An unchanged node keeps its entire annex, a rebuilt node
+    place as long as the other one is used. A node object that occurs at several places in the input
+    can also do so in the result, hence writing to it changes all of them. An unchanged node keeps its entire annex, a rebuilt node
     only the entries in `PRESERVED_ANNEX_ATTRS`.
     """
 
