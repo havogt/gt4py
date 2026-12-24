@@ -23,6 +23,7 @@ from gt4py.next.iterator.transforms import (
     inline_dynamic_shifts,
     inline_fundefs,
     inline_lifts,
+    inline_scan_domains,
     prune_empty_concat_where,
     remove_broadcast,
     symbol_ref_utils,
@@ -163,6 +164,8 @@ def _shared_prefix(
     ir = concat_where.canonicalize_domain_argument(ir)
     if fold_constants:
         ir = ConstantFolding.apply(ir)  # type: ignore[assignment]  # always an itir.Program
+
+    ir = inline_scan_domains.inline_scan_domains(ir)  # before domain inference
 
     ir = infer_domain.infer_program(
         ir,
