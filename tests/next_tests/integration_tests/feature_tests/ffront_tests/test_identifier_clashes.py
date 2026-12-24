@@ -279,3 +279,24 @@ def test_param_named_like_renamed_param_of_function(cartesian_case):
     cases.verify_with_default_data(
         cartesian_case, _param_with_trailing_underscore, ref=lambda a, b, a_: a - a_[0] * b
     )
+
+
+@gtx.field_operator
+def _scale_by_difference(f: cases.IFloatField, a: float64, c: float64) -> cases.IFloatField:
+    values = (a * a, a - c)
+    return f * values[1]
+
+
+@gtx.program
+def _scalar_param_with_trailing_underscore(
+    f: cases.IFloatField, a: float64, a_: float64, out: cases.IFloatField
+):
+    _scale_by_difference(f, a * 3.0, a_, out=out)
+
+
+def test_scalar_param_named_like_renamed_param_of_function(cartesian_case):
+    cases.verify_with_default_data(
+        cartesian_case,
+        _scalar_param_with_trailing_underscore,
+        ref=lambda f, a, a_: f * (a * 3.0 - a_),
+    )
