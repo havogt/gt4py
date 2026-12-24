@@ -28,15 +28,14 @@ class RemapSymbolRefs(PreserveLocationVisitor, rewriting.UnchangedNodeTranslator
     PRESERVED_ANNEX_ATTRS = ("type", "recorded_shifts", "domain")
 
     def __init__(self) -> None:
-        self._inserted: set[str] = set()
+        self._inserted: set[int] = set()
 
     def visit_SymRef(self, node: ir.SymRef, *, symbol_map: Dict[str, ir.Node]):
-        name = str(node.id)
-        if (replacement := symbol_map.get(name)) is None:
+        if (replacement := symbol_map.get(str(node.id))) is None:
             return node
-        if name in self._inserted:
+        if id(replacement) in self._inserted:
             return ir_misc.copy_tree(replacement)
-        self._inserted.add(name)
+        self._inserted.add(id(replacement))
         # the location is set by `PreserveLocationVisitor`
         return ir_misc.copy_root(replacement)
 

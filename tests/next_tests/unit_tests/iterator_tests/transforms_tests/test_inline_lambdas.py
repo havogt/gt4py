@@ -129,8 +129,12 @@ def test_input_metadata_is_not_modified(body):
     assert metadata(testee) == expected
 
 
-def test_result_has_no_node_twice():
-    result = inline_lambda(im.let("x", im.plus("a", "b"))(im.call("f")("x", "x")))
+@pytest.mark.parametrize("params", ["xx", "xy"], ids=["same_param", "same_arg"])
+def test_result_has_no_node_twice(params):
+    arg = im.plus("a", "b")
+    result = inline_lambda(
+        im.let(*((param, arg) for param in sorted(set(params))))(im.call("f")(*params))
+    )
     nodes = [node for node in result.pre_walk_values() if isinstance(node, ir.Node)]
     assert len({id(node) for node in nodes}) == len(nodes)
 
