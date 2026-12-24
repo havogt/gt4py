@@ -533,3 +533,74 @@ def test_shifted_args_with_common_subexpression(uids: utils.IDGeneratorPool):
         testee, offset_provider_type={}, allow_undeclared_symbols=True, uids=uids
     )
     assert actual == expected
+
+
+@pytest.mark.parametrize("params", [("a", "b", "c"), ("b", "a", "c")])
+def test_arg_named_like_other_param(uids: utils.IDGeneratorPool, params):
+    d = im.domain("cartesian_domain", {IDim: (0, 1)})
+    scan_stencil = im.scan(im.lambda_("state", "x")(im.plus("state", im.deref("x"))), True, 0, IDim)
+    args = {
+        "a": im.ref("b", field_type),
+        "b": im.as_fieldop(scan_stencil, d)(im.ref("x", field_type)),  # not fused
+        "c": im.op_as_fieldop("neg", d)(im.ref("y", field_type)),
+    }
+    new_params = {"a": "b_", "b": "b", "c": "y"}
+    testee = im.as_fieldop(
+        im.lambda_(*params)(
+            im.minus(im.deref("a"), im.multiplies_(im.deref("b"), im.deref("c"))),
+        ),
+        d,
+    )(*(args[p] for p in params))
+    expected = im.as_fieldop(
+        im.lambda_(*(new_params[p] for p in params))(
+            im.minus(im.deref("b_"), im.multiplies_(im.deref("b"), im.call("neg")(im.deref("y"))))
+        ),
+        d,
+    )(*({**args, "c": im.ref("y", field_type)}[p] for p in params))
+    actual = fuse_as_fieldop.FuseAsFieldOp.apply(
+        testee, offset_provider_type={}, allow_undeclared_symbols=True, uids=uids
+    )
+    assert actual == expected
+
+
+@pytest.mark.parametrize("use_carry", [True, False])
+def test_arg_named_like_scan_carry(uids: utils.IDGeneratorPool, use_carry):
+    d = im.domain("cartesian_domain", {IDim: (0, 1)})
+
+    def scan(param1, param2, value2):
+        value = im.minus(im.deref(param1), value2)
+        return im.scan(
+            im.lambda_("state", param1, param2)(im.plus("state", value) if use_carry else value),
+            True,
+            0,
+            IDim,
+        )
+
+    testee = im.as_fieldop(scan("a", "b", im.deref("b")), d)(
+        im.ref("state", field_type), im.op_as_fieldop("neg", d)(im.ref("y", field_type))
+    )
+    expected = im.as_fieldop(scan("state_", "y", im.call("neg")(im.deref("y"))), d)(
+        im.ref("state", field_type), im.ref("y", field_type)
+    )
+    actual = fuse_as_fieldop.FuseAsFieldOp.apply(
+        testee, offset_provider_type={}, allow_undeclared_symbols=True, uids=uids
+    )
+    assert actual == expected
+
+
+def test_field_in_fused_arg_named_like_other_param(uids: utils.IDGeneratorPool):
+    # the fields have different dimensions, so taking one for the other also changes the type
+    d = im.domain("cartesian_domain", {IDim: (0, 1), JDim: (0, 1)})
+    field_type_ij = ts.FieldType(dims=[IDim, JDim], dtype=field_type.dtype)
+    scan_stencil = im.scan(im.lambda_("state", "x")(im.plus("state", im.deref("x"))), True, 0, JDim)
+    scan = im.as_fieldop(scan_stencil, d)(im.ref("b", field_type_ij))
+    testee = im.as_fieldop(im.lambda_("u", "a")(im.minus(im.deref("u"), im.deref("a"))), d)(
+        im.op_as_fieldop("neg", d)(im.ref("a", field_type)), scan
+    )
+    expected = im.as_fieldop(
+        im.lambda_("a_", "a")(im.minus(im.call("neg")(im.deref("a_")), im.deref("a"))), d
+    )(im.ref("a", field_type), scan)
+    actual = fuse_as_fieldop.FuseAsFieldOp.apply(
+        testee, offset_provider_type={}, allow_undeclared_symbols=True, uids=uids
+    )
+    assert actual == expected

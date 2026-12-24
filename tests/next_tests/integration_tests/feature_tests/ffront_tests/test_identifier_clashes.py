@@ -300,3 +300,76 @@ def test_scalar_param_named_like_renamed_param_of_function(cartesian_case):
         _scalar_param_with_trailing_underscore,
         ref=lambda f, a, a_: f * (a * 3.0 - a_),
     )
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _accumulate(state: float64, x: float64) -> float64:
+    return state + x
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_abc(state: float64, a: float64, b: float64, c: float64) -> float64:
+    return 0.5 * state + a - b * c
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_bac(state: float64, b: float64, a: float64, c: float64) -> float64:
+    return 0.5 * state + a - b * c
+
+
+@gtx.field_operator
+def _arg_named_like_later_param(
+    b: cases.IKFloatField, x: cases.IKFloatField, y: cases.IKFloatField
+) -> cases.IKFloatField:
+    return _scan_abc(b, _accumulate(x), y * y)
+
+
+@gtx.field_operator
+def _arg_named_like_earlier_param(
+    b: cases.IKFloatField, x: cases.IKFloatField, y: cases.IKFloatField
+) -> cases.IKFloatField:
+    return _scan_bac(_accumulate(x), b, y * y)
+
+
+@gtx.field_operator
+def _arg_named_like_carry(
+    state: cases.IKFloatField, x: cases.IKFloatField, y: cases.IKFloatField
+) -> cases.IKFloatField:
+    return _scan_abc(state, _accumulate(x), y * y)
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_ua(carry: float64, u: float64, a: float64) -> float64:
+    return carry + 100.0 * u + a
+
+
+@gtx.field_operator
+def _field_in_arg_named_like_other_param(
+    a: cases.IKFloatField, b: cases.IKFloatField
+) -> cases.IKFloatField:
+    return _scan_ua(a + 1.0, _accumulate(b))
+
+
+@pytest.mark.uses_scan
+def test_field_in_scan_operator_argument_named_like_other_param(cartesian_case):
+    a, b = np.arange(24.0).reshape(2, 3, 4)
+    ref = np.cumsum(100.0 * (a + 1.0) + np.cumsum(b, axis=1), axis=1)
+    fields = (gtx.as_field([IDim, KDim], f, allocator=cartesian_case.allocator) for f in (a, b))
+    out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
+
+    cases.verify(cartesian_case, _field_in_arg_named_like_other_param, *fields, out=out, ref=ref)
+
+
+@pytest.mark.uses_scan
+@pytest.mark.parametrize(
+    "testee", [_arg_named_like_later_param, _arg_named_like_earlier_param, _arg_named_like_carry]
+)
+def test_scan_operator_argument_names(cartesian_case, testee):
+    a, x, y = np.arange(36.0).reshape(3, 3, 4)
+    ref = a - np.cumsum(x, axis=1) * y**2
+    for k in range(1, 4):
+        ref[:, k] += 0.5 * ref[:, k - 1]
+    fields = (gtx.as_field([IDim, KDim], f, allocator=cartesian_case.allocator) for f in (a, x, y))
+    out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
+
+    cases.verify(cartesian_case, testee, *fields, out=out, ref=ref)
