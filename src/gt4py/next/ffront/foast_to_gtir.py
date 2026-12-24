@@ -510,7 +510,18 @@ class FieldOperatorLowering(eve.PreserveLocationVisitor, eve.NodeTranslator):
         return im.let(cond_symref_name, cond_)(result)
 
     def _visit_halo_exchange(self, node: foast.Call, **kwargs: Any) -> itir.Expr:
-        raise NotImplementedError("'halo_exchange' is only supported in embedded execution.")
+        field = self.visit(node.args[0], **kwargs)
+        extent = node.args[1]
+        assert isinstance(extent, foast.TupleExpr)
+        chains: list[tuple[str, ...]] = []
+        for chain in extent.elts:
+            assert isinstance(chain, foast.TupleExpr)
+            offsets = []
+            for offset in chain.elts:
+                assert isinstance(offset.type, ts.OffsetType)
+                offsets.append(str(offset.type.tag))
+            chains.append(tuple(offsets))
+        return im.halo_exchange(field, chains)
 
     def _visit_concat_where(self, node: foast.Call, **kwargs: Any) -> itir.FunCall:
         # TODO(tehrengruber): Use `tree_map_tuple` when the domain inference is able to handle

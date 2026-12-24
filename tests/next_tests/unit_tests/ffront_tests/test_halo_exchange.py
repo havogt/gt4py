@@ -13,9 +13,10 @@ import pytest
 
 import gt4py.next as gtx
 from gt4py.next import embedded, errors, neighbor_sum
-from gt4py.next.experimental import halo_exchange
 from gt4py.next.errors.exceptions import EmbeddedExecutionError
+from gt4py.next.experimental import halo_exchange
 from gt4py.next.ffront.func_to_foast import FieldOperatorParser
+from gt4py.next.iterator import ir as itir
 
 
 Edge = gtx.Dimension("Edge")
@@ -119,13 +120,25 @@ def test_halo_exchange_cartesian_offset_type_deduction():
         FieldOperatorParser.apply_to_function(testee)
 
 
-def test_halo_exchange_lowering_is_not_implemented():
+def test_halo_exchange_lowering():
     @gtx.field_operator(backend=None)
     def testee(field: EdgeField) -> EdgeField:
-        return halo_exchange(field, ((V2E,),))
+        return halo_exchange(field, ((E2C2V, V2E),))
 
-    with pytest.raises(NotImplementedError, match="only supported in embedded execution"):
-        testee.__gt_gtir__()
+    assert str(testee.__gt_gtir__().expr) == "halo_exchange(field, {{E2C2Vₒ, V2Eₒ}})"
+
+
+def test_halo_exchange_tuple_lowering():
+    @gtx.field_operator(backend=None)
+    def testee(fields: tuple[EdgeField, EdgeField]) -> tuple[EdgeField, EdgeField]:
+        return halo_exchange(fields, ((V2E,),))
+
+    (exchange,) = [
+        node
+        for node in testee.__gt_gtir__().expr.pre_walk_values().if_isinstance(itir.FunCall)
+        if node.fun == itir.SymRef(id="halo_exchange")
+    ]
+    assert str(exchange) == "halo_exchange(fields, {{V2Eₒ}})"
 
 
 class RecordingExchange:

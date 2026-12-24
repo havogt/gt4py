@@ -166,7 +166,7 @@ def _assert_valid_and_minimal(program: itir.Program, is_available: IsAvailable) 
 
 
 def test_chain_of_stencils():
-    # out(Cell) <- e(Edge) <- c(Cell) <- a(Edge)
+    # a on edges is read by c on cells, c by e on edges, and e by the output on cells
     testee = _program(
         im.let("c", _stencil(1.0, "C2E")("a"))(
             im.let("e", _stencil(2.0, "E2C")("c"))(_stencil(3.0, "C2E")("e"))
@@ -340,6 +340,43 @@ def test_infeasible():
     assert (exc_info.value.input_name, exc_info.value.chain) == ("a", ("C2E",))
 
 
+def test_points_on_the_way_must_be_in_the_local_halo():
+    testee = _program(
+        _stencil(3.0, "C2E")(_stencil(2.0, "E2C")(_stencil(1.0, "C2E")("a"))),
+        {"a": EDGE_FIELD},
+        (Cell,),
+    )
+
+    def is_available(name: str | None, chain: Chain) -> bool:
+        return name is not None or chain != ("C2E", "E2C")
+
+    assert [v.chain for v in _violations(testee, is_available)] == [("C2E", "E2C", "C2E")]
+    (exchange,) = _exchanges(_place(testee, is_available))
+    assert _extent(exchange) == [("C2E",)]
+
+
+def test_stencil_parameters_do_not_capture_symbols():
+    stencil = im.lambda_("x")(im.plus(im.deref("x"), im.ref("__stencil_arg0")))
+    testee = _program(
+        im.as_fieldop(stencil)("a"), {"a": CELL_FIELD, "__stencil_arg0": float64}, (Cell,)
+    )
+    with pytest.raises(ValueError, match="Undefined symbol __stencil_arg0"):
+        _place(testee, _up_to(1))
+
+
+@pytest.mark.parametrize("name", ["t", "__halo_exchange_0"])
+def test_violation_is_found_for_any_name(name):
+    exchanged = im.halo_exchange(name, [("C2E2C",)])
+    testee = _program(
+        im.let(name, _stencil(1.0, "C2E")("a"))(_stencil(2.0, "E2C", "E2C")(exchanged, name)),
+        {"a": EDGE_FIELD},
+        (Edge,),
+    )
+    (violation,) = _violations(testee, _up_to(3))
+    assert violation.chain == ("E2C",)
+    assert violation.reason == "read outside of the extent"
+
+
 def test_horizontal_cartesian_offset_is_refused():
     testee = _program(
         im.as_fieldop(im.lambda_("x")(im.deref(im.shift(im.cartesian_offset(Cell), 1)("x"))))("a"),
@@ -447,7 +484,10 @@ class _RandomCase:
         for i, chains in enumerate(needed):
             name = None if i in exchanged else f"v{i}"
             if (i in exchanged or i < self.num_inputs) and not all(
-                self.is_available(name, c) for c in chains if c
+                self.is_available(name, c)
+                and all(self.is_available(None, c[:length]) for length in range(1, len(c)))
+                for c in chains
+                if c
             ):
                 return None
         extents = [c for i in exchanged for c in needed[i] if c]
