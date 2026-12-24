@@ -259,3 +259,23 @@ def test_locals_of_function_called_in_condition(cartesian_case, x, z):
     factor = (1.0 if (x + 4.0) ** 2 + (2.0 * z) ** 2 > 30.0 else 2.0) * (x + 3.0)
 
     cases.verify(cartesian_case, _condition_same_local, a, x, z, out=out, ref=a.asnumpy() * factor)
+
+
+@gtx.field_operator
+def _difference_of_products(
+    a: tuple[cases.IFloatField, cases.IFloatField], c: tuple[cases.IFloatField, cases.IFloatField]
+) -> cases.IFloatField:
+    return a[0] - c[0] * a[1]
+
+
+@gtx.field_operator
+def _param_with_trailing_underscore(
+    a: cases.IFloatField, b: cases.IFloatField, a_: tuple[cases.IFloatField, cases.IFloatField]
+) -> cases.IFloatField:
+    return _difference_of_products((a, b), a_)
+
+
+def test_param_named_like_renamed_param_of_function(cartesian_case):
+    cases.verify_with_default_data(
+        cartesian_case, _param_with_trailing_underscore, ref=lambda a, b, a_: a - a_[0] * b
+    )

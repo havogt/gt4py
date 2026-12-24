@@ -153,3 +153,14 @@ def test_rename_keeps_type_of_symbol():
     )
     assert result == im.lambda_("y_")(im.plus("y", "y_"))
     assert result.params[0].type == result.expr.args[1].type == int_type
+
+
+def test_renamed_param_does_not_capture_name_in_body():
+    testee = im.let("a", im.make_tuple("a", "b"))(im.plus(im.tuple_get(0, "a"), "a_"))
+    assert inline_lambda(testee) == im.plus(im.tuple_get(0, im.make_tuple("a", "b")), "a_")
+
+
+def test_renamed_inner_param_does_not_capture_name_in_body():
+    # `y` is renamed to not capture the argument
+    testee = im.let("x", "y")(im.lambda_("y")(im.call("f")("x", "y", "y_")))
+    assert inline_lambda(testee) == im.lambda_("y__")(im.call("f")("y", "y__", "y_"))
