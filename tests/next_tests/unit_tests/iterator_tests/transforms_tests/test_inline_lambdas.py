@@ -9,8 +9,15 @@
 import pytest
 
 from gt4py.next.type_system import type_specifications as ts
+from gt4py.eve import SourceLocation
+from gt4py.next.iterator import ir
 from gt4py.next.iterator.ir_utils import ir_makers as im
-from gt4py.next.iterator.transforms.inline_lambdas import InlineLambdas
+from gt4py.next.iterator.transforms.inline_lambdas import (
+    InlineLambdas,
+    inline_lambda,
+)
+
+from next_tests.unit_tests.iterator_tests.transforms_tests.utils import metadata
 
 
 test_data = [
@@ -105,3 +112,40 @@ def test_type_preservation():
     testee.type = testee.annex.type = ts.ScalarType(kind=ts.ScalarKind.FLOAT32)
     inlined = InlineLambdas.apply(testee)
     assert inlined.type == inlined.annex.type == ts.ScalarType(kind=ts.ScalarKind.FLOAT32)
+
+
+@pytest.mark.parametrize(
+    "body", [im.plus("b", 1), im.ref("x"), im.plus("x", "x")], ids=["unused", "argument", "twice"]
+)
+def test_input_metadata_is_not_modified(body):
+    arg = im.plus("c", 1)
+    body.location = arg.location = SourceLocation("file", 1, 1)
+    testee = im.let("x", arg)(body)
+    testee.location = SourceLocation("file", 2, 1)
+    testee.annex.domain = "domain"
+    expected = metadata(testee)
+    result = inline_lambda(testee)
+    assert result.location == testee.location and result.annex.domain == "domain"
+    assert metadata(testee) == expected
+
+
+def test_result_has_no_node_twice():
+    result = inline_lambda(im.let("x", im.plus("a", "b"))(im.call("f")("x", "x")))
+    nodes = [node for node in result.pre_walk_values() if isinstance(node, ir.Node)]
+    assert len({id(node) for node in nodes}) == len(nodes)
+
+
+def test_unchanged_subtrees_are_shared():
+    unchanged = im.lambda_("y")(im.plus("y", "b"))
+    result = inline_lambda(im.let("x", "a")(im.call("f")("x", unchanged)))
+    assert result.args[1] is unchanged
+
+
+def test_rename_keeps_type_of_symbol():
+    int_type = ts.ScalarType(kind=ts.ScalarKind.INT32)
+    # `y` is renamed to not capture the argument
+    result = inline_lambda(
+        im.let("x", "y")(im.lambda_(im.sym("y", int_type))(im.plus("x", im.ref("y", int_type))))
+    )
+    assert result == im.lambda_("y_")(im.plus("y", "y_"))
+    assert result.params[0].type == result.expr.args[1].type == int_type
