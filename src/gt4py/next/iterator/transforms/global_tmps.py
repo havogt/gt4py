@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Mapping
 from typing import Callable, Literal, Optional, cast
 
 from gt4py.next import common, utils as next_utils
@@ -317,6 +318,7 @@ def create_global_tmps(
     symbolic_domain_sizes: Optional[dict[str, itir.Expr]] = None,
     *,
     uids: next_utils.IDGeneratorPool,
+    owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
 ) -> itir.Program:
     """
     Given an `itir.Program` create temporaries for intermediate values.
@@ -334,6 +336,7 @@ def create_global_tmps(
         # `if_(cond, tb, fb)` expression where re-inference might extend the domain of tb and fb.
         # See :class:`infer_domain.infer_expr` for details.
         keep_existing_domains=True,
+        owned_domains=owned_domains,
     )
     program = type_inference.infer(
         program, offset_provider_type=common.offset_provider_to_type(offset_provider)

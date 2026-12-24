@@ -22,6 +22,7 @@ from gt4py.next.iterator.transforms import (
     inline_dynamic_shifts,
     inline_fundefs,
     inline_lifts,
+    place_halo_exchanges,
     prune_empty_concat_where,
     remove_broadcast,
     symbol_ref_utils,
@@ -145,6 +146,7 @@ def apply_common_transforms(
     # TODO(tehrengruber): Remove this option again as soon as we have the necessary builtins
     #  to work with / translate domains.
     use_max_domain_range_on_unstructured_shift: Optional[bool] = None,
+    halo: place_halo_exchanges.HaloDescription | None = None,
 ) -> itir.Program:
     assert isinstance(ir, itir.Program)
     # TODO(tehrengruber): Allow `common.OffsetProviderType`, but domain inference currently
@@ -174,6 +176,10 @@ def apply_common_transforms(
     ir = dead_code_elimination.dead_code_elimination(
         ir, uids=uids, offset_provider_type=offset_provider_type
     )  # domain inference does not support dead-code
+    if halo is not None:
+        ir = place_halo_exchanges.place_halo_exchanges(
+            ir, offset_provider_type=offset_provider_type, uids=uids, halo=halo
+        )
     ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
         ir, offset_provider_type=offset_provider_type, uids=uids
     )  # domain inference does not support dynamic offsets yet
@@ -184,10 +190,13 @@ def apply_common_transforms(
         ir,
         offset_provider=offset_provider,
         symbolic_domain_sizes=symbolic_domain_sizes,
+        owned_domains=halo.owned_domains if halo is not None else None,
     )
-    ir = prune_empty_concat_where.prune_empty_concat_where(
-        ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
-    )
+    # Every rank must participate in exchanges, even in branches empty on this rank.
+    if halo is None:
+        ir = prune_empty_concat_where.prune_empty_concat_where(
+            ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
+        )
     ir = remove_broadcast.RemoveBroadcast.apply(ir)
 
     ir = concat_where.transform_to_as_fieldop(ir)
@@ -236,6 +245,7 @@ def apply_common_transforms(
             offset_provider=offset_provider,
             symbolic_domain_sizes=symbolic_domain_sizes,
             uids=uids,
+            owned_domains=halo.owned_domains if halo is not None else None,
         )
 
     ir = NormalizeShifts().visit(ir)
@@ -273,6 +283,7 @@ def apply_fieldview_transforms(
     # TODO(tehrengruber): Remove this option again as soon as we have the necessary builtins
     #  to work with / translate domains.
     use_max_domain_range_on_unstructured_shift: Optional[bool] = None,
+    halo: place_halo_exchanges.HaloDescription | None = None,
 ) -> itir.Program:
     offset_provider_type = common.offset_provider_to_type(offset_provider)
 
@@ -289,9 +300,15 @@ def apply_fieldview_transforms(
         ir, uids=uids, offset_provider_type=offset_provider_type
     )
 
+    if halo is not None:
+        ir = NormalizeShifts().visit(ir)
     ir = dead_code_elimination.dead_code_elimination(
         ir, offset_provider_type=offset_provider_type, uids=uids
     )
+    if halo is not None:
+        ir = place_halo_exchanges.place_halo_exchanges(
+            ir, offset_provider_type=offset_provider_type, uids=uids, halo=halo
+        )
     ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
         ir, offset_provider_type=offset_provider_type, uids=uids
     )  # domain inference does not support dynamic offsets yet
@@ -304,9 +321,12 @@ def apply_fieldview_transforms(
         ir,
         symbolic_domain_sizes=symbolic_domain_sizes,
         offset_provider=offset_provider,
+        owned_domains=halo.owned_domains if halo is not None else None,
     )
-    ir = prune_empty_concat_where.prune_empty_concat_where(
-        ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
-    )
+    # Every rank must participate in exchanges, even in branches empty on this rank.
+    if halo is None:
+        ir = prune_empty_concat_where.prune_empty_concat_where(
+            ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
+        )
     ir = remove_broadcast.RemoveBroadcast.apply(ir)
     return ir

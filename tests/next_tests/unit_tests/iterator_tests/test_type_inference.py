@@ -186,6 +186,18 @@ def expression_test_cases():
         (im.shift("V2E", 1)(im.ref("it", it_on_v_of_e_type)), it_on_e_of_e_type),
         # cartesian shift via `CartesianOffset`
         (im.shift(Ioff, 1)(im.ref("it", it_ijk_type)), it_ijk_type),
+        # halo_exchange
+        (
+            im.halo_exchange(im.ref("inp", float_edge_field), (("V2E",),)),
+            float_edge_field,
+        ),
+        (
+            im.halo_exchange(
+                im.ref("inp", ts.TupleType(types=[float_edge_field, float_vertex_field])),
+                (("V2E",),),
+            ),
+            ts.TupleType(types=[float_edge_field, float_vertex_field]),
+        ),
         # as_fieldop
         (
             im.as_fieldop("deref", i_domain)(im.ref("inp", float_i_field)),

@@ -16,7 +16,7 @@ class NamedRangeType(ts.TypeSpec):
     dim: common.Dimension
 
 
-class OffsetLiteralType(ts.TypeSpec):
+class OffsetLiteralType(ts.DataType):
     value: str
 
 

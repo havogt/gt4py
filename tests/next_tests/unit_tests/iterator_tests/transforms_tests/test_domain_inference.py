@@ -1453,3 +1453,92 @@ def test_broadcast():
         "in_field": {IDim: (0, 10)},
     }
     run_test_expr(testee, testee, domain, expected_domains)
+
+
+def _halo_domain(
+    ranges: dict[common.Dimension, tuple[int, int]],
+) -> domain_utils.SymbolicDomain:
+    return domain_utils.SymbolicDomain.from_expr(im.domain(common.GridType.CARTESIAN, ranges))
+
+
+HALO_OWNED_DOMAINS = _halo_domain({IDim: (1, 4), JDim: (2, 5)}).ranges
+
+
+def test_halo_exchange_uses_owned_horizontal_domain() -> None:
+    domain = _halo_domain({IDim: (6, 10)})
+    testee = im.halo_exchange(im.ref("a", float_i_field), (("V2E",),))
+    actual, accessed = infer_domain.infer_expr(
+        testee, domain, offset_provider={}, owned_domains=HALO_OWNED_DOMAINS
+    )
+    assert actual.annex.domain == domain
+    assert accessed == {"a": _halo_domain({IDim: (1, 4)})}
+
+
+def test_halo_exchange_keeps_vertical_range_from_access_domain() -> None:
+    domain = _halo_domain({IDim: (6, 10), KDim: (3, 7)})
+    field_type = ts.FieldType(dims=[IDim, KDim], dtype=float_type)
+    testee = im.halo_exchange(im.ref("a", field_type), (("V2E",),))
+    actual, accessed = infer_domain.infer_expr(
+        testee, domain, offset_provider={}, owned_domains=HALO_OWNED_DOMAINS
+    )
+    assert actual.annex.domain == domain
+    assert accessed == {"a": _halo_domain({IDim: (1, 4), KDim: (3, 7)})}
+
+
+def test_halo_exchange_tuple_elementwise() -> None:
+    domains = (_halo_domain({IDim: (6, 10)}), _halo_domain({JDim: (7, 9)}))
+    field_type = ts.TupleType(types=[float_i_field, ts.FieldType(dims=[JDim], dtype=float_type)])
+    testee = im.halo_exchange(im.ref("a", field_type), (("V2E",),))
+    actual, accessed = infer_domain.infer_expr(
+        testee, domains, offset_provider={}, owned_domains=HALO_OWNED_DOMAINS
+    )
+    assert actual.annex.domain == domains
+    assert accessed == {"a": (_halo_domain({IDim: (1, 4)}), _halo_domain({JDim: (2, 5)}))}
+
+
+def test_halo_exchange_uses_owned_domain_when_access_is_empty() -> None:
+    domain = _halo_domain({IDim: (6, 6)})
+    testee = im.halo_exchange(im.ref("a", float_i_field), (("V2E",),))
+    actual, accessed = infer_domain.infer_expr(
+        testee, domain, offset_provider={}, owned_domains=HALO_OWNED_DOMAINS
+    )
+    assert actual.annex.domain == domain
+    assert accessed == {"a": _halo_domain({IDim: (1, 4)})}
+
+
+def test_halo_exchange_never_accessed() -> None:
+    testee = im.halo_exchange(im.ref("a", float_i_field), (("V2E",),))
+    actual, accessed = infer_domain.infer_expr(
+        testee,
+        infer_domain.DomainAccessDescriptor.NEVER,
+        offset_provider={},
+        owned_domains={},
+    )
+    assert actual.annex.domain == infer_domain.DomainAccessDescriptor.NEVER
+    assert accessed == {"a": infer_domain.DomainAccessDescriptor.NEVER}
+
+
+@pytest.mark.parametrize("owned_domains", [None, {}])
+def test_halo_exchange_requires_owned_domains(
+    owned_domains: dict[common.Dimension, domain_utils.SymbolicRange] | None,
+) -> None:
+    testee = im.halo_exchange(im.ref("a", float_i_field), (("V2E",),))
+    with pytest.raises(ValueError, match="owned"):
+        infer_domain.infer_expr(
+            testee,
+            _halo_domain({IDim: (6, 10)}),
+            offset_provider={},
+            owned_domains=owned_domains,
+        )
+
+
+def test_halo_exchange_behind_let() -> None:
+    domain = _halo_domain({IDim: (6, 10)})
+    testee = im.let("x", im.halo_exchange(im.ref("a", float_i_field), (("V2E",),)))(
+        im.as_fieldop("deref")("x")
+    )
+    actual, accessed = infer_domain.infer_expr(
+        testee, domain, offset_provider={}, owned_domains=HALO_OWNED_DOMAINS
+    )
+    assert actual.args[0].annex.domain == domain
+    assert accessed == {"a": _halo_domain({IDim: (1, 4)})}
