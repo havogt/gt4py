@@ -113,6 +113,12 @@ def test_scan_keeps_range_on_axis():
     assert drop(program(im.as_fieldop(scan, domain)("ik"))) == expected
 
 
+def test_scan_keeps_referenced_domain():
+    testee = im.let("d", ik_domain)(im.as_fieldop(scan, "d")("ik"))
+
+    assert drop(program(testee)) == testee
+
+
 def test_scan_keeps_unrecoverable_dimension():
     expected = im.as_fieldop(scan, cartesian({IDim: INF, KDim: (3, 9)}))("k")
 

@@ -57,8 +57,9 @@ class _DropDomains(eve.PreserveLocationVisitor, visitors.ImmutableLeafSharingTra
 
         as_fieldop(λ(it) → ·it + 1, c⟨ I: [0, 5[ ⟩)(1)  →  as_fieldop(λ(it) → ·it + 1, c⟨ I: [-∞, ∞[ ⟩)(1)
 
-    The domain of a scan must not be a reference, see `inline_scan_domains`. The input is not
-    modified and shares no nodes with the result.
+    The domain of a scan is not altered if it is a reference, see `inline_scan_domains`.
+
+    The input is not modified and shares no nodes with the result.
     """
 
     offset_provider_type: common.OffsetProviderType
@@ -91,6 +92,9 @@ class _DropDomains(eve.PreserveLocationVisitor, visitors.ImmutableLeafSharingTra
             return self.visit_Node(node)
 
         stencil, domain = node.fun.args
+        if cpm.is_applied_scan(node) and isinstance(domain, itir.SymRef):
+            return self.visit_Node(node)
+
         assert isinstance(domain.type, ts.DomainType) and isinstance(domain.type.dims, list)
         dims: list[common.Dimension] = domain.type.dims
         ranges: dict[common.Dimension, tuple[itir.Expr, itir.Expr]] = {}

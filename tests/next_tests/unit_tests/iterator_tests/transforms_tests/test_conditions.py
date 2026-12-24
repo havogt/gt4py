@@ -17,7 +17,7 @@ from gt4py.next.ffront.foast_to_gtir import FieldOperatorLowering
 from gt4py.next.ffront.func_to_foast import FieldOperatorParser
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import ir_makers as im
-from gt4py.next.iterator.transforms import conditions, merge_let, pass_manager, rewriting
+from gt4py.next.iterator.transforms import canonicalize, conditions, merge_let, rewriting
 from gt4py.next.iterator.type_system import inference
 from gt4py.next.type_system import type_specifications as ts
 
@@ -382,12 +382,11 @@ def _canonicalized_in_prefix(
     )
     if merge_lets:
         program = merge_let.MergeLet().visit(program)
-    program = pass_manager._shared_prefix(
+    program = canonicalize.canonicalize(
         program,
         offset_provider={},
         symbolic_domain_sizes=None,
         uids=utils.IDGeneratorPool(),
-        fold_constants=True,
     )
     # the frontend puts a hash of the mask into the name of its symbol
     names: dict[str, str] = {}
