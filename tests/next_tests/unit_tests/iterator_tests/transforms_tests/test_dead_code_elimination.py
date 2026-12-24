@@ -145,3 +145,28 @@ def test_shared_argument_gets_two_domains(uids: utils.IDGeneratorPool):
     assert [str(branch.annex.domain.as_expr()) for branch in (true_branch, false_branch)] == [
         str(im.domain(common.GridType.CARTESIAN, {TDim: range_})) for range_ in ((0, 5), (5, 10))
     ]
+
+
+@pytest.mark.parametrize("length", [13, 30])
+def test_chain_of_conditions(length):
+    # each condition is only known after the tuple of the previous one was removed
+    expr = im.tuple_get(1, f"t{length}")
+    for i in reversed(range(length)):
+        previous = im.tuple_get(1, f"t{i}")
+        expr = im.let(
+            f"t{i + 1}",
+            im.if_(
+                im.tuple_get(0, f"t{i}"),
+                im.make_tuple(True, im.op_as_fieldop("plus")(previous, "inp2")),
+                im.make_tuple(False, "inp2"),
+            ),
+        )(expr)
+    program = program_factory(im.let("t0", im.make_tuple(True, "inp1"))(expr))
+    result = dead_code_elimination.dead_code_elimination(
+        program, uids=utils.IDGeneratorPool(), offset_provider_type={}
+    )
+
+    expected = im.ref("inp1")
+    for _ in range(length):
+        expected = im.op_as_fieldop("plus")(expected, "inp2")
+    assert result == program_factory(expected)

@@ -6,10 +6,16 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+from typing import Final
+
 from gt4py.next import common, utils
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.transforms import inline_and_fold
 from gt4py.next.iterator.transforms.collapse_tuple import CollapseTuple
+
+
+#: Every round removes something, hence this only guards against an endless loop.
+_MAX_ROUNDS: Final = 100
 
 
 def dead_code_elimination(
@@ -51,7 +57,7 @@ def dead_code_elimination(
     must be a non-trivial expression as otherwise cps tuple inlining would also resolve this case.
     """
     p = inline_and_fold.inline_and_fold(program)
-    for _ in range(10):
+    for _ in range(_MAX_ROUNDS):
         # get rid of tuple elements that are never accessed
         # `{a, b}[0]` -> `a`
         collapsed: itir.Program = CollapseTuple.apply(  # type: ignore[assignment]  # always an itir.Program
