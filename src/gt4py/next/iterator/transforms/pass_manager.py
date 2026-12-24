@@ -13,6 +13,7 @@ from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, ir_makers as im
 from gt4py.next.iterator.transforms import (
     concat_where,
+    conditions,
     dead_code_elimination,
     expand_tuple_maps,
     fuse_as_fieldop,
@@ -154,6 +155,7 @@ def _shared_prefix(
     ir = dead_code_elimination.dead_code_elimination(
         ir, uids=uids, offset_provider_type=offset_provider_type
     )  # domain inference does not support dead-code
+    ir = conditions.canonicalize_conditions(ir)
     ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
         ir, offset_provider_type=offset_provider_type, uids=uids
     )  # domain inference does not support dynamic offsets yet
