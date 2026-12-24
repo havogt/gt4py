@@ -6,7 +6,10 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+from __future__ import annotations
+
 import dataclasses
+from typing import TypeAlias
 
 from gt4py import eve
 from gt4py.next.iterator import ir as itir
@@ -14,13 +17,53 @@ from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm
 from gt4py.next.iterator.transforms import inline_lambdas, symbol_ref_utils
 
 
-def _scan_domain_refs(node: itir.Node) -> set[str]:
-    return {
-        ref
-        for expr in node.pre_walk_values()
-        if cpm.is_applied_scan(expr) and len(expr.fun.args) == 2
-        for ref in symbol_ref_utils.collect_symbol_refs(expr.fun.args[1])
-    }
+@dataclasses.dataclass(frozen=True)
+class _Binding:
+    param: itir.Sym
+    value: itir.Expr
+    scope: _Scope  # of `value`
+
+
+#: Maps the name of each visible let-bound symbol to its binding.
+_Scope: TypeAlias = dict[str, _Binding]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ScanDomainBindings(eve.NodeVisitor):
+    """Collect the let-bound symbols the domain of a scan refers to, possibly through others."""
+
+    #: `id` of the parameters, as different symbols can have the same name.
+    params: set[int] = dataclasses.field(default_factory=set)
+
+    @classmethod
+    def apply(cls, program: itir.Program) -> set[int]:
+        visitor = cls()
+        visitor.visit(program, scope={})
+        return visitor.params
+
+    def _add_refs(self, expr: itir.Expr, scope: _Scope) -> None:
+        for ref in symbol_ref_utils.collect_symbol_refs(expr):
+            binding = scope.get(ref)
+            if binding is not None and id(binding.param) not in self.params:
+                self.params.add(id(binding.param))
+                self._add_refs(binding.value, binding.scope)
+
+    def visit_Lambda(self, node: itir.Lambda, *, scope: _Scope) -> None:
+        params = {param.id for param in node.params}
+        self.visit(node.expr, scope={k: v for k, v in scope.items() if k not in params})
+
+    def visit_FunCall(self, node: itir.FunCall, *, scope: _Scope) -> None:
+        if cpm.is_applied_scan(node) and len(node.fun.args) == 2:
+            self._add_refs(node.fun.args[1], scope)
+        if cpm.is_let(node):
+            self.visit(node.args, scope=scope)
+            bindings = {
+                str(param.id): _Binding(param, arg, scope)
+                for param, arg in zip(node.fun.params, node.args, strict=True)
+            }
+            self.visit(node.fun.expr, scope={**scope, **bindings})
+        else:
+            self.generic_visit(node, scope=scope)
 
 
 @dataclasses.dataclass
@@ -41,28 +84,24 @@ class _InlineScanDomains(eve.PreserveLocationVisitor, eve.NodeTranslator):
 
     PRESERVED_ANNEX_ATTRS = ("domain",)
 
-    #: Symbols referenced in the domain of a scan, possibly through an inlined value.
-    refs: set[str]
+    #: `id` of the let-bound parameters to inline.
+    params: set[int]
 
     @classmethod
     def apply(cls, program: itir.Program) -> itir.Program:
-        refs = _scan_domain_refs(program)
-        if not refs:
+        params = _ScanDomainBindings.apply(program)
+        if not params:
             return program
-        return cls(refs=refs).visit(program)
+        return cls(params=params).visit(program)
 
     def visit_FunCall(self, node: itir.FunCall) -> itir.Expr:
-        # Post-order, so that a value inlined into a scan domain is seen by the enclosing `let`s.
-        node = self.generic_visit(node)
+        new_node = self.generic_visit(node)
         if not cpm.is_let(node):
-            return node
-        eligible = [param.id in self.refs for param in node.fun.params]
+            return new_node
+        eligible = [id(param) in self.params for param in node.fun.params]
         if not any(eligible):
-            return node
-        for arg, is_eligible in zip(node.args, eligible, strict=True):
-            if is_eligible:
-                self.refs |= set(symbol_ref_utils.collect_symbol_refs(arg))
-        return inline_lambdas.inline_lambda(node, eligible_params=eligible)
+            return new_node
+        return inline_lambdas.inline_lambda(new_node, eligible_params=eligible)
 
 
 inline_scan_domains = _InlineScanDomains.apply

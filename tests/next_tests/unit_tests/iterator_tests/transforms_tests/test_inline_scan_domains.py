@@ -84,3 +84,44 @@ def test_inline_bound_without_capture():
 
     assert actual.fun.expr.fun.args[1] == _k_domain("n", 9)
     assert actual.fun.params[0].id != "n"
+
+
+def test_keep_other_binding_of_same_name():
+    # `start` is a bound of the scan in the first operand, but a field in the second one
+    product = im.op_as_fieldop("multiplies")
+    field = im.let("start", product("inp", "inp"))(product("start", "start"))
+    testee = im.op_as_fieldop("plus")(
+        im.let("start", im.plus("n", 1))(im.as_fieldop(scan, _k_domain("start", 9))("inp")), field
+    )
+    expected = im.op_as_fieldop("plus")(
+        im.as_fieldop(scan, _k_domain(im.plus("n", 1), 9))("inp"), field
+    )
+
+    assert inline_scan_domains(_program(testee)).body[0].expr == expected
+
+
+def test_keep_shadowed_binding():
+    product = im.op_as_fieldop("multiplies")("inp", "inp")
+    testee = im.let("start", product)(
+        im.op_as_fieldop("plus")(
+            "start",
+            im.let("start", im.plus("n", 1))(im.as_fieldop(scan, _k_domain("start", 9))("inp")),
+        )
+    )
+    expected = im.let("start", product)(
+        im.op_as_fieldop("plus")("start", im.as_fieldop(scan, _k_domain(im.plus("n", 1), 9))("inp"))
+    )
+
+    assert inline_scan_domains(_program(testee)).body[0].expr == expected
+
+
+def test_keep_binding_with_name_of_parameter():
+    # the bound `n` is a parameter of the program
+    testee = im.op_as_fieldop("plus")(
+        im.as_fieldop(scan, _k_domain("n", 9))("inp"),
+        im.let("n", im.op_as_fieldop("multiplies")("inp", "inp"))(
+            im.op_as_fieldop("plus")("n", "n")
+        ),
+    )
+
+    assert inline_scan_domains(_program(testee)).body[0].expr == testee
