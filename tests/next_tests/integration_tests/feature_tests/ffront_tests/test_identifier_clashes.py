@@ -373,3 +373,37 @@ def test_scan_operator_argument_names(cartesian_case, testee):
     out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
 
     cases.verify(cartesian_case, testee, *fields, out=out, ref=ref)
+
+
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_param_named_like_builtin(state: float64, log: float64) -> float64:
+    t = log + log
+    return state + t * t * log
+
+
+@gtx.field_operator
+def _param_named_like_builtin(a: cases.IKFloatField, b: cases.IKFloatField) -> cases.IKFloatField:
+    return _scan_param_named_like_builtin(a * b)
+
+
+# `cast_` is the name of a builtin of the iterator IR
+@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+def _scan_param_named_cast(state: float64, cast: float64) -> float64:
+    cast = cast + cast
+    return state + cast * cast * cast / 4.0
+
+
+@gtx.field_operator
+def _params_named_cast(cast: cases.IKFloatField, b: cases.IKFloatField) -> cases.IKFloatField:
+    return _scan_param_named_cast(cast * b) * 2.0
+
+
+@pytest.mark.uses_scan
+@pytest.mark.parametrize("testee", [_param_named_like_builtin, _params_named_cast])
+def test_scan_operator_parameter_named_like_builtin_used_repeatedly(cartesian_case, testee):
+    a, b = np.arange(24.0).reshape(2, 3, 4)
+    ref = np.cumsum(4.0 * (a * b) ** 3, axis=1)
+    fields = (gtx.as_field([IDim, KDim], f, allocator=cartesian_case.allocator) for f in (a, b))
+    out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
+
+    cases.verify(cartesian_case, testee, *fields, out=out, ref=ref)

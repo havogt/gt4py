@@ -60,6 +60,11 @@ class CountSymbolRefs:
             >>> CountSymbolRefs.apply(expr, symbol_names=["x", "z"])
             Counter({'x': 2, 'z': 1})
 
+            References to builtins are only counted if they are asked for:
+
+            >>> CountSymbolRefs.apply(expr, symbol_names=["plus"])
+            Counter({'plus': 4})
+
             In some cases, e.g. when the type of the reference is required, the references instead
             of strings can be retrieved.
             >>> CountSymbolRefs.apply(expr, as_ref=True)
@@ -67,11 +72,13 @@ class CountSymbolRefs:
         """
         refs: dict[str, itir.SymRef] = {}  # first reference to each symbol
         counts: dict[str, int] = {}
+        symbol_names = set(symbol_names) if symbol_names else None
+        # A requested name can be the name of a symbol that shadows a builtin.
+        ignored_names = _BUILTIN_NAMES if ignore_builtins and not symbol_names else frozenset()
         # This runs for every inlined lambda call. A visitor is several times slower.
-        _count_refs(node, _BUILTIN_NAMES if ignore_builtins else frozenset(), (), refs, counts)
+        _count_refs(node, ignored_names, (), refs, counts)
 
         if symbol_names:
-            symbol_names = set(symbol_names)
             counts = {k: v for k, v in counts.items() if k in symbol_names}
 
         if as_ref:
