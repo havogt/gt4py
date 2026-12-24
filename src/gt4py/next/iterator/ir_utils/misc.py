@@ -6,6 +6,7 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import copy
 import dataclasses
 from collections import ChainMap
 from typing import Callable, Iterable, TypeVar, cast
@@ -17,6 +18,9 @@ from gt4py.next.iterator import embedded, ir as itir
 from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, ir_makers as im
 from gt4py.next.iterator.transforms import inline_lambdas
 from gt4py.next.type_system import type_specifications as ts
+
+
+_NodeT = TypeVar("_NodeT", bound=itir.Node)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -259,6 +263,24 @@ def grid_type_from_program(program: itir.Program) -> common.GridType:
 
 
 SymOrStr = TypeVar("SymOrStr", itir.Sym, str)
+
+
+def copy_root(node: _NodeT) -> _NodeT:
+    """Copy `node`, but not its children, such that its type, location and annex can be modified."""
+    result = copy.copy(node)
+    if (annex := getattr(node, "__node_annex__", None)) is not None:
+        # `copy.copy` shares the annex object
+        object.__setattr__(result, "__node_annex__", eve_utils.Namespace(**vars(annex)))
+    return result
+
+
+class _CopyTree(visitors.ImmutableLeafSharingTranslator):
+    PRESERVED_ANNEX_ATTRS = ("type", "recorded_shifts", "domain")
+
+
+def copy_tree(node: _NodeT) -> _NodeT:
+    """Copy `node` and its children. A node that occurs at several places is copied for each."""
+    return _CopyTree().visit(node)
 
 
 def unique_symbol(sym: SymOrStr, reserved_names: Iterable[str]) -> SymOrStr:

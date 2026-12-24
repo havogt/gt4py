@@ -15,7 +15,7 @@ from gt4py.next.iterator import ir
 from gt4py.next.iterator.ir_utils import ir_makers as im, misc as ir_misc
 from gt4py.next.iterator.ir_utils.common_pattern_matcher import is_applied_lift
 from gt4py.next.iterator.transforms.remap_symbols import RemapSymbolRefs, RenameSymbols
-from gt4py.next.iterator.transforms.symbol_ref_utils import CountSymbolRefs
+from gt4py.next.iterator.transforms.symbol_ref_utils import CountSymbolRefs, collect_all_names
 from gt4py.next.iterator.type_system import inference as itir_inference
 
 
@@ -34,7 +34,10 @@ def inline_lambda(  # see todo above
 
     assert len(eligible_params) == len(node.fun.params) == len(node.args)
 
-    if opcount_preserving:
+    if opcount_preserving and not all(
+        isinstance(arg, (ir.SymRef, ir.Literal, ir.OffsetLiteral, ir.CartesianOffset))
+        for arg in node.args
+    ):
         ref_counts = CountSymbolRefs.apply(node.fun.expr, [p.id for p in node.fun.params])
 
         for i, param in enumerate(node.fun.params):
@@ -67,12 +70,12 @@ def inline_lambda(  # see todo above
 
     refs: set[str] = set().union(
         *(
-            arg.pre_walk_values().if_isinstance(ir.SymRef).getattr("id").to_set()
+            collect_all_names(arg)[0]
             for arg, eligible in zip(node.args, eligible_params)
             if eligible
         )
     )
-    syms: set[str] = node.fun.pre_walk_values().if_isinstance(ir.Sym).getattr("id").to_set()
+    _, syms = collect_all_names(node.fun)
     clashes = refs & syms
     fun = node.fun
     if clashes:
@@ -96,6 +99,8 @@ def inline_lambda(  # see todo above
     new_expr = RemapSymbolRefs().visit(fun.expr, symbol_map=symbol_map)
 
     if all(eligible_params):
+        if new_expr is fun.expr:
+            new_expr = ir_misc.copy_root(new_expr)
         new_expr.location = node.location
     else:
         new_expr = ir.FunCall(

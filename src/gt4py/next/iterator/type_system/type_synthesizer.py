@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
+import types
 from collections.abc import Callable, Iterable
 from typing import Optional, TypeVar, Union, cast, overload
 
@@ -27,6 +28,14 @@ def _type_synth_arg_cache_key(type_or_synth: TypeOrTypeSynthesizer) -> int:
         return id(type_or_synth)
     # TODO(tehrengruber): use regular __hash__ again when ts.TypeSpec supports it.
     return hash(eve_utils.content_hash(type_or_synth, ignore_identity=True))
+
+
+def _parameter_names(fun: Callable) -> Iterable[str]:
+    if isinstance(fun, types.FunctionType) and not hasattr(fun, "__wrapped__"):
+        # `inspect.signature` is slow and this runs for every lambda function that is inferred.
+        code = fun.__code__
+        return code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+    return inspect.signature(fun).parameters
 
 
 @dataclasses.dataclass
@@ -51,7 +60,7 @@ class TypeSynthesizer:
     cache: bool = False
 
     def __post_init__(self):
-        if "offset_provider_type" not in inspect.signature(self.type_synthesizer).parameters:
+        if "offset_provider_type" not in _parameter_names(self.type_synthesizer):
             synthesizer = self.type_synthesizer
             self.type_synthesizer = lambda *args, offset_provider_type, **kwargs: synthesizer(
                 *args, **kwargs

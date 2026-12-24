@@ -200,7 +200,7 @@ def apply_common_transforms(
         ir = InlineLambdas.apply(ir, opcount_preserving=True)
 
     if extract_temporaries:
-        ir = infer(ir, inplace=True, offset_provider_type=offset_provider_type)
+        ir = infer(ir, offset_provider_type=offset_provider_type)
         ir = global_tmps.create_global_tmps(
             ir,
             offset_provider=offset_provider,

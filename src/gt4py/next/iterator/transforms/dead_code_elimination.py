@@ -8,9 +8,8 @@
 
 from gt4py.next import common, utils
 from gt4py.next.iterator import ir as itir
+from gt4py.next.iterator.transforms import inline_and_fold
 from gt4py.next.iterator.transforms.collapse_tuple import CollapseTuple
-from gt4py.next.iterator.transforms.constant_folding import ConstantFolding
-from gt4py.next.iterator.transforms.inline_lambdas import InlineLambdas
 
 
 def dead_code_elimination(
@@ -23,7 +22,8 @@ def dead_code_elimination(
     Perform dead code elimination on a program by simplifying or removing
     unused or unreachable code constructs.
 
-    This transformation is a composition of InlineLambdas, ConstantFolding, and CollapseTuple.
+    This transformation is a composition of `inline_and_fold` and `CollapseTuple`, repeated until
+    the program does not change anymore. It returns the given object if there is nothing to do.
 
     Example:
     ```
@@ -50,31 +50,22 @@ def dead_code_elimination(
     and `tuple_get` propagation would also remove the tuple. Additionally, `non_trivial_expr`,
     must be a non-trivial expression as otherwise cps tuple inlining would also resolve this case.
     """
-    # ensure all constant let bindings are inlined
-    # `let var=True in if_(var, val1, val2) end` -> `if_(True, val1, val2)`
-    # TODO(tehrengruber): we only want to inline literals here
-    program = InlineLambdas.apply(program, opcount_preserving=True)
-
-    # remove the unreachable if branches
-    # e.g. `if_(True, val1, val2)` -> `val1`
-    program = ConstantFolding.apply(program)  # type: ignore[assignment]  # always an itir.Program
-
-    # inline again since after constant folding some expressions might not be referenced anymore,
-    # e.g. `let field = as_fieldop(...) in val1 end` -> `val1`.
-    # TODO(tehrengruber): If we first re-arrange the tree such that let bindings are placed as
-    #  close as possible to references to them we don't need to inline again here.
-    # note: `force_inline_lambda_args` increases the size of the tree and may not be required for
-    # dead-code-elimination, but is needed later since the domain inference cannot handle "user"
-    # functions, e.g. `let f = λ(...) → ... in f(...)`
-    program = InlineLambdas.apply(program, opcount_preserving=True, force_inline_lambda_args=True)
-
-    # get rid of tuple elements that are never accessed
-    # `{a, b}[0]` -> `a`
-    program = CollapseTuple.apply(
-        program,
-        enabled_transformations=~CollapseTuple.Transformation.PROPAGATE_TO_IF_ON_TUPLES,
-        uids=uids,
-        offset_provider_type=offset_provider_type,
-    )  # type: ignore[assignment]  # always an itir.Program
-
-    return program
+    p = inline_and_fold.inline_and_fold(program)
+    for _ in range(10):
+        # get rid of tuple elements that are never accessed
+        # `{a, b}[0]` -> `a`
+        collapsed: itir.Program = CollapseTuple.apply(  # type: ignore[assignment]  # always an itir.Program
+            p,
+            # `inline_and_fold` removes the left-overs
+            remove_letified_make_tuple_elements=False,
+            enabled_transformations=~CollapseTuple.Transformation.PROPAGATE_TO_IF_ON_TUPLES,
+            uids=uids,
+            offset_provider_type=offset_provider_type,
+        )
+        # `CollapseTuple` always adds bindings with new names, so only compare after removing them.
+        q = inline_and_fold.inline_and_fold(collapsed)
+        if q == p:
+            # The types in `q` have just been inferred, those in `p` can be missing or outdated.
+            return program if q == program else q
+        p = q
+    raise RuntimeError("Dead code elimination did not converge.")

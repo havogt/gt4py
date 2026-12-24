@@ -38,7 +38,7 @@ from gt4py.next.iterator.ir_utils import (
     ir_makers as im,
     misc as ir_misc,
 )
-from gt4py.next.iterator.transforms import infer_domain
+from gt4py.next.iterator.transforms import infer_domain, remap_symbols, symbol_ref_utils
 from gt4py.next.program_processors.runners.dace import sdfg_args as gtx_dace_args
 from gt4py.next.program_processors.runners.dace.lowering import (
     gtir_domain,
@@ -464,6 +464,18 @@ def translate_scan_fieldop(
     assert len(scan_expr.args) == 4
     stencil_expr = scan_expr.args[0]
     assert isinstance(stencil_expr, gtir.Lambda)
+
+    # The names of the symbols for the shape and offset of a field are derived from its name. If a
+    # parameter has the name of a symbol in scope, its symbols would have a different value inside
+    # the nested SDFG than outside, which the SDFG transformations do not support.
+    if clashes := [str(p.id) for p in stencil_expr.params if p.id in ctx.scope_symbols]:
+        refs, syms = symbol_ref_utils.collect_all_names(stencil_expr)
+        reserved_names = {*ctx.scope_symbols, *refs, *syms}
+        name_map: dict[str, str] = {}
+        for name in clashes:
+            name_map[name] = ir_misc.unique_symbol(name, reserved_names)
+            reserved_names.add(name_map[name])
+        stencil_expr = remap_symbols.RenameSymbols().visit(stencil_expr, name_map=name_map)
 
     # params[0]: the lambda parameter to propagate the scan carry on the vertical dimension
     scan_carry = stencil_expr.params[0].id
