@@ -14,6 +14,7 @@ from gt4py.next import common, utils, visitors
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.transforms import fuse_as_fieldop, inline_lambdas, trace_shifts
 from gt4py.next.iterator.transforms.symbol_ref_utils import collect_symbol_refs
+from gt4py.next.type_system import type_specifications as ts
 
 
 def _dynamic_shift_args(node: itir.Expr) -> list[bool] | None:
@@ -74,7 +75,10 @@ class InlineDynamicShifts(visitors.ImmutableLeafSharingTranslator, eve.VisitorWi
         while dynamic_shift_args := _dynamic_shift_args(expr):
             assert isinstance(expr, itir.FunCall) and len(expr.fun.args) in [1, 2]  # type: ignore[attr-defined]  # ensured by is_applied_as_fieldop in _dynamic_shift_args
             fuse_args = [
-                not isinstance(inp, itir.SymRef) and dynamic_shift_arg
+                not isinstance(inp, itir.SymRef)
+                # the same everywhere, so it needs no domain
+                and not isinstance(inp.type, ts.ScalarType)
+                and dynamic_shift_arg
                 for inp, dynamic_shift_arg in zip(expr.args, dynamic_shift_args, strict=True)
             ]
             if not any(fuse_args):

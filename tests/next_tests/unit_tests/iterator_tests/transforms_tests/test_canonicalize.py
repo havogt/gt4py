@@ -163,6 +163,10 @@ PROGRAMS = {
     "two_dynamic_reads": im.let("c", times("a", "b"))(
         plus(read_at("c", "off"), read_at("c", im.op_as_fieldop("plus")("off", 1)))
     ),
+    "dynamic_read_of_scaled_field": read_at(times("a", im.plus("scalar", 1.0)), "off"),
+    "dynamic_read_of_field_scaled_by_shared_scalar": im.let("s", im.plus("scalar", 1.0))(
+        im.let("c", times("a", "s"))(plus(read_at("c", "off"), times("c", "s")))
+    ),
     "dynamic_read_by_scan": scan_at(times("a", "b"), "off"),
     "dynamic_read_by_scan_and_map": im.let("c", times("a", "b"))(plus(scan_at("c", "off"), "c")),
     # `b` is the name of a parameter, but the value read is computed
