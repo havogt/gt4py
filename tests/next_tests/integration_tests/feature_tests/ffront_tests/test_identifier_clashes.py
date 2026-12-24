@@ -407,3 +407,38 @@ def test_scan_operator_parameter_named_like_builtin_used_repeatedly(cartesian_ca
     out = gtx.zeros({IDim: 3, KDim: 4}, allocator=cartesian_case.allocator)
 
     cases.verify(cartesian_case, testee, *fields, out=out, ref=ref)
+
+
+@gtx.field_operator
+def _shift_param_named_like_builtin(
+    log: cases.IFloatField, b: cases.IFloatField
+) -> cases.IFloatField:
+    return log(IDim + 1) * log + b * b
+
+
+@gtx.field_operator
+def _field_operator_param_named_like_builtin(
+    a: cases.IFloatField, b: cases.IFloatField
+) -> cases.IFloatField:
+    return _shift_param_named_like_builtin(a * b, b)
+
+
+@pytest.mark.uses_cartesian_shift
+def test_field_operator_parameter_named_like_builtin(cartesian_case):
+    a = cases.allocate(
+        cartesian_case, _field_operator_param_named_like_builtin, "a", extend={IDim: (0, 1)}
+    )()
+    b = cases.allocate(
+        cartesian_case, _field_operator_param_named_like_builtin, "b", extend={IDim: (0, 1)}
+    )()
+    out = cases.allocate(cartesian_case, _field_operator_param_named_like_builtin, cases.RETURN)()
+    ab = a.asnumpy() * b.asnumpy()
+
+    cases.verify(
+        cartesian_case,
+        _field_operator_param_named_like_builtin,
+        a,
+        b,
+        out=out,
+        ref=ab[1:] * ab[:-1] + b.asnumpy()[:-1] ** 2,
+    )
