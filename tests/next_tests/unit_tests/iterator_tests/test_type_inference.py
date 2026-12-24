@@ -281,6 +281,12 @@ def expression_test_cases():
             ),
             ts.TupleType(types=[float_i_field, float_i_field]),
         ),
+        # halo_exchange
+        (im.halo_exchange(im.ref("a", float_i_field), [("V2E", "E2C")]), float_i_field),
+        (
+            im.halo_exchange(im.ref("a", ts.TupleType(types=[float_i_field] * 2)), [("V2E",)]),
+            ts.TupleType(types=[float_i_field] * 2),
+        ),
         # concat_where
         (
             im.concat_where(

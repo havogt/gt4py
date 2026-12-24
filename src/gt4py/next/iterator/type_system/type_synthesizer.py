@@ -642,6 +642,18 @@ def as_fieldop(
 
 
 @_register_builtin_type_synthesizer
+def halo_exchange(
+    field: ts.FieldType | ts.TupleType | ts.DeferredType, extent: ts.TupleType
+) -> ts.FieldType | ts.TupleType | ts.DeferredType:
+    assert all(
+        isinstance(offset, it_ts.OffsetLiteralType) and isinstance(offset.value, str)
+        for chain in extent
+        for offset in chain  # type: ignore[union-attr]  # chains are tuples
+    )
+    return field
+
+
+@_register_builtin_type_synthesizer
 def get_domain_range(field: ts.FieldType, dim: ts.DimensionType) -> ts.TupleType:
     return ts.TupleType(
         types=[ts.ScalarType(kind=getattr(ts.ScalarKind, builtins.INTEGER_INDEX_BUILTIN.upper()))]

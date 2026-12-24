@@ -432,6 +432,11 @@ def get_domain_range(*args):
     raise BackendNotSelectedError()
 
 
+@builtin_dispatch
+def halo_exchange(*args):
+    raise BackendNotSelectedError()
+
+
 UNARY_MATH_NUMBER_BUILTINS = {"abs", "neg"}
 UNARY_LOGICAL_BUILTINS = {"not_"}
 UNARY_MATH_FP_BUILTINS = {
@@ -506,6 +511,7 @@ BUILTINS = {
     "cast_",
     "deref",
     "get_domain_range",
+    "halo_exchange",  # `halo_exchange(field, extent)` updates `field` on the points not owned by this rank that are reached by the neighbor chains in `extent`
     "if_",
     "index",  # `index(dim)` creates a dim-field that has the current index at each point
     "shift",

@@ -604,6 +604,20 @@ def broadcast(expr: ExprLike, dims: Iterable[common.Dimension]) -> itir.FunCall:
     return call("broadcast")(expr, make_tuple(*(axis_literal(dim) for dim in dims)))
 
 
+def halo_exchange(expr: ExprLike, chains: Iterable[Iterable[str]]) -> itir.FunCall:
+    """
+    Create a halo_exchange FunCall of `expr` for the points at the end of the neighbor `chains`.
+
+    Examples
+    --------
+    >>> str(halo_exchange("a", (("E2C2V", "V2E"),)))
+    'halo_exchange(a, {{E2C2Vₒ, V2Eₒ}})'
+    """
+    return call("halo_exchange")(
+        expr, make_tuple(*(make_tuple(*(ensure_offset(o) for o in chain)) for chain in chains))
+    )
+
+
 def cartesian_offset(
     domain: common.Dimension, codomain: Optional[common.Dimension] = None
 ) -> itir.CartesianOffset:

@@ -1,0 +1,498 @@
+# GT4Py - GridTools Framework
+#
+# Copyright (c) 2014-2024, ETH Zurich
+# All rights reserved.
+#
+# Please, refer to the LICENSE file in the root directory.
+# SPDX-License-Identifier: BSD-3-Clause
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import os
+import random
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from gt4py import eve
+from gt4py.next import common, utils
+from gt4py.next.iterator import ir as itir
+from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, ir_makers as im
+from gt4py.next.iterator.transforms import connectivity_chains
+from gt4py.next.iterator.transforms.place_halo_exchanges import (
+    Chain,
+    InfeasibleHaloExchangeError,
+    IsAvailable,
+    check_halo_validity,
+    place_halo_exchanges,
+)
+from gt4py.next.type_system import type_info, type_specifications as ts
+
+
+Cell = common.Dimension("Cell")
+Edge = common.Dimension("Edge")
+Vertex = common.Dimension("Vertex")
+K = common.Dimension("K", kind=common.DimensionKind.VERTICAL)
+
+float64 = ts.ScalarType(kind=ts.ScalarKind.FLOAT64)
+CELL_FIELD = ts.FieldType(dims=[Cell], dtype=float64)
+EDGE_FIELD = ts.FieldType(dims=[Edge], dtype=float64)
+CELL_K_FIELD = ts.FieldType(dims=[Cell, K], dtype=float64)
+
+OFFSETS = {
+    "E2C": (Edge, Cell),
+    "C2E": (Cell, Edge),
+    "E2V": (Edge, Vertex),
+    "V2E": (Vertex, Edge),
+    "C2V": (Cell, Vertex),
+    "V2C": (Vertex, Cell),
+    "C2E2C": (Cell, Cell),
+}
+OFFSET_PROVIDER_TYPE = {
+    name: common.NeighborConnectivityType(
+        domain=(origin, common.Dimension(name, kind=common.DimensionKind.LOCAL)),
+        codomain=codomain,
+        skip_value=None,
+        dtype=np.dtype(np.int32),
+        max_neighbors=2,
+    )
+    for name, (origin, codomain) in OFFSETS.items()
+}
+
+
+def _program(
+    expr: itir.Expr, params: dict[str, ts.TypeSpec], *out_dims: tuple[common.Dimension, ...]
+) -> itir.Program:
+    domains = [
+        im.domain(common.GridType.UNSTRUCTURED, {dim: (0, 1) for dim in dims}) for dims in out_dims
+    ]
+    out_types = [ts.FieldType(dims=list(dims), dtype=float64) for dims in out_dims]
+    single = len(out_dims) == 1
+    return itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[im.sym(name, type_) for name, type_ in params.items()]
+        + [im.sym("out", out_types[0] if single else ts.TupleType(types=out_types))],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=expr,
+                domain=domains[0] if single else im.make_tuple(*domains),
+                target=im.ref("out"),
+            )
+        ],
+    )
+
+
+def _stencil(constant: float, *steps: str | None, num_results: int = 1):
+    """Sum the constant and the arguments, each read at a neighbor or in place."""
+    args = [f"a{i}" for i in range(len(steps))]
+    result: itir.Expr = im.literal_from_value(constant)
+    for arg, step in zip(args, steps, strict=True):
+        result = im.plus(result, im.deref(arg if step is None else im.shift(step, 0)(arg)))
+    if num_results > 1:
+        result = im.make_tuple(*(im.plus(result, float(i)) for i in range(num_results)))
+    return im.as_fieldop(im.lambda_(*args)(result))
+
+
+def _up_to(length: int, **input_length: int) -> IsAvailable:
+    return lambda name, chain: len(chain) <= input_length.get(name, length)
+
+
+def _place_unchecked(program: itir.Program, is_available: IsAvailable) -> itir.Program:
+    return place_halo_exchanges(
+        program,
+        offset_provider_type=OFFSET_PROVIDER_TYPE,
+        uids=utils.IDGeneratorPool(),
+        is_available=is_available,
+    )
+
+
+def _place(program: itir.Program, is_available: IsAvailable) -> itir.Program:
+    result = _place_unchecked(program, is_available)
+    _assert_valid_and_minimal(result, is_available)
+    return result
+
+
+def _exchanges(program: itir.Program) -> list[itir.FunCall]:
+    return [
+        node
+        for node in program.body[0].expr.pre_walk_values().if_isinstance(itir.FunCall)
+        if cpm.is_call_to(node, "halo_exchange")
+    ]
+
+
+def _extent(exchange: itir.FunCall) -> list[Chain]:
+    return [tuple(offset.value for offset in chain.args) for chain in exchange.args[1].args]
+
+
+@dataclasses.dataclass
+class _ReplaceExchange(eve.NodeTranslator):
+    index: int
+    extent: list[Chain] | None
+    count: int = 0
+
+    def visit_FunCall(self, node: itir.FunCall) -> itir.FunCall:
+        is_exchange = cpm.is_call_to(node, "halo_exchange")
+        index = self.count
+        self.count += is_exchange
+        node = self.generic_visit(node)
+        if not is_exchange or index != self.index:
+            return node
+        return node.args[0] if self.extent is None else im.halo_exchange(node.args[0], self.extent)
+
+
+def _violations(program: itir.Program, is_available: IsAvailable):
+    return check_halo_validity(
+        program, offset_provider_type=OFFSET_PROVIDER_TYPE, is_available=is_available
+    )
+
+
+def _assert_valid_and_minimal(program: itir.Program, is_available: IsAvailable) -> None:
+    assert _violations(program, is_available) == []
+    for i, exchange in enumerate(_exchanges(program)):
+        assert _violations(_ReplaceExchange(i, None).visit(program), is_available)
+        extent = _extent(exchange)
+        for chain in extent:
+            others = [c for c in extent if c != chain]
+            shortened = [*others, *([chain[:-1]] if len(chain) > 1 else [])]
+            for reduced in (others, shortened):
+                if reduced:
+                    assert _violations(_ReplaceExchange(i, reduced).visit(program), is_available)
+
+
+def test_chain_of_stencils():
+    # out(Cell) <- e(Edge) <- c(Cell) <- a(Edge)
+    testee = _program(
+        im.let("c", _stencil(1.0, "C2E")("a"))(
+            im.let("e", _stencil(2.0, "E2C")("c"))(_stencil(3.0, "C2E")("e"))
+        ),
+        {"a": EDGE_FIELD},
+        (Cell,),
+    )
+    assert _exchanges(_place(testee, _up_to(3))) == []
+
+    (exchange,) = _exchanges(_place(testee, _up_to(2)))
+    assert _extent(exchange) == [("C2E",)]
+    assert exchange.args[0].args[0].args[0] == im.ref("a")
+
+    assert [_extent(e) for e in _exchanges(_place(testee, _up_to(1)))] == [
+        [("C2E",)],
+        [("E2C",)],
+    ]
+
+
+def test_exact_result():
+    testee = _program(
+        im.as_fieldop(im.lambda_("x")(im.deref(im.shift("E2C", 0)("x"))))(
+            im.as_fieldop(im.lambda_("y")(im.deref(im.shift("C2E", 1)("y"))))("a")
+        ),
+        {"a": EDGE_FIELD},
+        (Edge,),
+    )
+    result = _place(testee, _up_to(1))
+    arg = "__stencil_arg0"
+    assert result.body[0].expr == im.as_fieldop(im.lambda_(arg)(im.deref(im.shift("E2C", 0)(arg))))(
+        im.halo_exchange(
+            im.as_fieldop(im.lambda_(arg)(im.deref(im.shift("C2E", 1)(arg))))("a"), [("E2C",)]
+        )
+    )
+    assert result.body[0].expr.type == EDGE_FIELD
+
+
+def test_value_closest_to_the_output_is_preferred():
+    testee = _program(
+        _stencil(3.0, "E2C")(_stencil(2.0, None)(_stencil(1.0, "C2E")("a"))),
+        {"a": EDGE_FIELD},
+        (Edge,),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert "2.0" in str(exchange.args[0].fun)
+
+
+def test_equal_expressions_are_exchanged_once():
+    def shared(param: str) -> itir.Expr:
+        return im.as_fieldop(im.lambda_(param)(im.deref(im.shift("C2E", 0)(param))))("a")
+
+    testee = _program(
+        im.make_tuple(_stencil(1.0, "E2C")(shared("x")), _stencil(2.0, "C2E2C")(shared("y"))),
+        {"a": EDGE_FIELD},
+        (Edge,),
+        (Cell,),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert _extent(exchange) == [("C2E2C",), ("E2C",)]
+
+
+def test_tuple_value_is_exchanged_as_a_whole():
+    pair = im.as_fieldop(
+        im.lambda_("x")(
+            im.make_tuple(im.deref(im.shift("C2E", 0)("x")), im.deref(im.shift("C2E", 1)("x")))
+        )
+    )("a")
+    testee = _program(
+        im.let("t", pair)(
+            _stencil(1.0, "E2C", "E2C", None)(
+                im.tuple_get(0, "t"), im.tuple_get(1, "t"), _stencil(2.0, None)("a")
+            )
+        ),
+        {"a": EDGE_FIELD},
+        (Edge,),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert exchange.type == ts.TupleType(types=[CELL_FIELD, CELL_FIELD])
+
+
+def test_one_field_is_preferred_over_a_tuple():
+    pair = im.as_fieldop(
+        im.lambda_("x")(im.make_tuple(im.deref("x"), im.plus(im.deref("x"), 1.0)))
+    )(_stencil(1.0, "C2E")("a"))
+    testee = _program(
+        im.let("t", pair)(_stencil(2.0, "E2C", "E2C")(im.tuple_get(0, "t"), im.tuple_get(1, "t"))),
+        {"a": EDGE_FIELD},
+        (Edge,),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert exchange.type == CELL_FIELD
+
+
+def test_demand_passes_through_if():
+    bool_ = ts.ScalarType(kind=ts.ScalarKind.BOOL)
+    testee = _program(
+        _stencil(3.0, "E2C")(im.if_("flag", _stencil(1.0, "C2E")("a"), _stencil(2.0, None)("b"))),
+        {"flag": bool_, "a": EDGE_FIELD, "b": CELL_FIELD},
+        (Edge,),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert "1.0" in str(exchange.args[0].fun)
+
+
+def test_demand_passes_through_concat_where():
+    testee = _program(
+        _stencil(3.0, "C2E2C")(
+            im.concat_where(
+                im.domain(common.GridType.UNSTRUCTURED, {K: (0, 1)}),
+                _stencil(1.0, "C2E2C")("a"),
+                _stencil(2.0, None)("b"),
+            )
+        ),
+        {"a": CELL_K_FIELD, "b": CELL_K_FIELD},
+        (Cell, K),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert "1.0" in str(exchange.args[0].fun)
+
+
+def test_vertical_offsets_and_fields_are_ignored():
+    k_field = ts.FieldType(dims=[K], dtype=float64)
+    stencil = im.as_fieldop(
+        im.lambda_("x", "k")(
+            im.plus(
+                im.deref(im.shift(im.cartesian_offset(K), 1)(im.shift("C2E2C", 0)("x"))),
+                im.deref("k"),
+            )
+        )
+    )
+    testee = _program(
+        stencil(stencil("a", "k"), _stencil(1.0, None)("k")),
+        {"a": CELL_K_FIELD, "k": k_field},
+        (Cell, K),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert _extent(exchange) == [("C2E2C",)]
+
+
+def test_values_with_neighbors_are_not_exchanged():
+    # the sum over the neighbors is exchanged instead of the list of them
+    neighbors = im.as_fieldop(im.lambda_("x")(im.neighbors("C2E", "x")))("a")
+    total = im.as_fieldop(
+        im.lambda_("x")(
+            im.call(im.call("reduce")("plus", im.literal_from_value(0.0)))(im.deref("x"))
+        )
+    )(neighbors)
+    testee = _program(_stencil(1.0, "E2C")(total), {"a": EDGE_FIELD}, (Edge,))
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert exchange.type == CELL_FIELD
+
+
+def test_input_is_exchanged():
+    testee = _program(
+        _stencil(1.0, "C2E", "C2E", None)(im.tuple_get(0, "t"), im.tuple_get(1, "t"), "b"),
+        {"t": ts.TupleType(types=[EDGE_FIELD, EDGE_FIELD]), "b": CELL_FIELD},
+        (Cell,),
+    )
+    assert len(_exchanges(_place(testee, _up_to(1, t=0)))) == 2
+
+    testee = _program(_stencil(1.0, "C2E")("a"), {"a": EDGE_FIELD}, (Cell,))
+    (exchange,) = _exchanges(_place(testee, _up_to(1, a=0)))
+    assert exchange.args[0] == im.ref("a")
+    assert _extent(exchange) == [("C2E",)]
+
+
+def test_infeasible():
+    testee = _program(_stencil(1.0, "C2E")("a"), {"a": EDGE_FIELD}, (Cell,))
+    with pytest.raises(InfeasibleHaloExchangeError, match=r"input 'a'.*\('C2E',\)") as exc_info:
+        _place(testee, _up_to(0))
+    assert (exc_info.value.input_name, exc_info.value.chain) == ("a", ("C2E",))
+
+
+def test_horizontal_cartesian_offset_is_refused():
+    testee = _program(
+        im.as_fieldop(im.lambda_("x")(im.deref(im.shift(im.cartesian_offset(Cell), 1)("x"))))("a"),
+        {"a": CELL_FIELD},
+        (Cell,),
+    )
+    with pytest.raises(NotImplementedError, match="Cartesian offsets in horizontal"):
+        place_halo_exchanges(
+            testee,
+            offset_provider_type={},
+            uids=utils.IDGeneratorPool(),
+            is_available=_up_to(1),
+        )
+
+
+def test_argument_of_halo_exchange_is_read_at_owned_points():
+    testee = _program(
+        _stencil(1.0, "E2C")(im.halo_exchange(_stencil(2.0, "C2E")("a"), [("E2C",)])),
+        {"a": EDGE_FIELD},
+        (Edge,),
+    )
+    assert connectivity_chains.trace_program(testee, OFFSET_PROVIDER_TYPE) == {
+        (): {"a": frozenset({connectivity_chains.Access(chain=("C2E",))})}
+    }
+
+
+NUM_RANDOM_GRAPHS = 40
+
+
+@dataclasses.dataclass
+class _RandomCase:
+    """A random data flow graph, with the reads as `(source, tuple element, offset)`."""
+
+    seed: int
+    dims: list[common.Dimension] = dataclasses.field(default_factory=list)
+    num_fields: list[int] = dataclasses.field(default_factory=list)
+    reads: list[list[tuple[int, int, str | None]]] = dataclasses.field(default_factory=list)
+    num_inputs: int = 2
+    num_computed: int = 6
+
+    def __post_init__(self) -> None:
+        rng = random.Random(self.seed)
+        for i in range(self.num_inputs + self.num_computed):
+            dim = rng.choice([Cell, Edge, Vertex])
+            reads = []
+            if i >= self.num_inputs:
+                for _ in range(rng.choice([1, 2, 2, 3])):
+                    source = rng.randrange(max(0, i - 4), i)
+                    steps = [n for n, dims in OFFSETS.items() if dims == (dim, self.dims[source])]
+                    if self.dims[source] == dim:
+                        steps.append(None)
+                    if steps:
+                        element = rng.randrange(self.num_fields[source])
+                        reads.append((source, element, rng.choice(steps)))
+                if not reads:
+                    source, dim = i - 1, self.dims[i - 1]
+                    reads.append((source, 0, None))
+            self.dims.append(dim)
+            self.num_fields.append(1 if i < self.num_inputs else rng.choice([1, 1, 1, 2]))
+            self.reads.append(reads)
+        last = len(self.dims) - 1
+        self.outputs = [last, last - 1]
+
+    def is_available(self, name: str | None, chain: Chain) -> bool:
+        def answer(key: str | None, likelihood: float) -> bool:
+            return random.Random(f"{self.seed} {key} {chain}").random() < likelihood
+
+        in_halo = answer(None, {1: 0.95, 2: 0.6}.get(len(chain), 0.2))
+        return in_halo and (name is None or answer(name, 0.8))
+
+    def _ref(self, value: int, element: int) -> itir.Expr:
+        name = im.ref(f"v{value}")
+        return name if self.num_fields[value] == 1 else im.tuple_get(element, name)
+
+    def program(self) -> itir.Program:
+        expr: itir.Expr = im.make_tuple(*(self._ref(o, 0) for o in self.outputs))
+        for i in reversed(range(self.num_inputs, len(self.dims))):
+            stencil = _stencil(
+                float(i), *(step for _, _, step in self.reads[i]), num_results=self.num_fields[i]
+            )
+            expr = im.let(f"v{i}", stencil(*(self._ref(s, e) for s, e, _ in self.reads[i])))(expr)
+        params = {
+            f"v{i}": ts.FieldType(dims=[self.dims[i]], dtype=float64)
+            for i in range(self.num_inputs)
+        }
+        return _program(expr, params, *((self.dims[o],) for o in self.outputs))
+
+    def brute_force_cost(self) -> tuple[int, int, int] | None:
+        costs = [
+            cost
+            for size in range(len(self.dims) + 1)
+            for subset in itertools.combinations(range(len(self.dims)), size)
+            if (cost := self._cost(set(subset))) is not None
+        ]
+        return min(costs, default=None)
+
+    def _cost(self, exchanged: set[int]) -> tuple[int, int, int] | None:
+        needed: list[set[Chain]] = [set() for _ in self.dims]
+        for output in self.outputs:
+            needed[output].add(())
+        for i in range(len(self.dims) - 1, -1, -1):
+            computed_at = {()} if i in exchanged and needed[i] else needed[i]
+            for source, _, step in self.reads[i]:
+                needed[source] |= {(*c, step) if step else c for c in computed_at}
+        for i, chains in enumerate(needed):
+            name = None if i in exchanged else f"v{i}"
+            if (i in exchanged or i < self.num_inputs) and not all(
+                self.is_available(name, c) for c in chains if c
+            ):
+                return None
+        extents = [c for i in exchanged for c in needed[i] if c]
+        return sum(self.num_fields[i] for i in exchanged), sum(map(len, extents)), len(extents)
+
+
+@pytest.mark.parametrize("seed", range(NUM_RANDOM_GRAPHS))
+def test_optimal_on_random_graphs(seed):
+    case = _RandomCase(seed)
+    expected = case.brute_force_cost()
+    if expected is None:
+        with pytest.raises(InfeasibleHaloExchangeError):
+            _place(case.program(), case.is_available)
+        return
+    exchanges = _exchanges(_place(case.program(), case.is_available))
+    extents = [chain for exchange in exchanges for chain in _extent(exchange)]
+    num_fields = sum(len(list(type_info.primitive_constituents(e.type))) for e in exchanges)
+    assert (num_fields, sum(map(len, extents)), len(extents)) == expected
+
+
+def test_random_graphs_are_not_trivial():
+    costs = [_RandomCase(seed).brute_force_cost() for seed in range(NUM_RANDOM_GRAPHS)]
+    num_fields = [cost[0] for cost in costs if cost is not None]
+    assert costs.count(None) >= 3
+    assert all(num_fields.count(n) >= 3 for n in (0, 1, 2))
+    assert max(num_fields) >= 3
+
+
+def test_deterministic():
+    outputs = {
+        subprocess.run(
+            [sys.executable, __file__],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        for seed in (0, 1, 42)
+    }
+    assert len(outputs) == 1
+    assert "halo_exchange" in outputs.pop()
+
+
+if __name__ == "__main__":
+    for seed in range(5):
+        case = _RandomCase(seed)
+        if case.brute_force_cost() is not None:
+            print(_place_unchecked(case.program(), case.is_available))
