@@ -75,16 +75,18 @@ def inline_lambda(  # see todo above
             if eligible
         )
     )
-    _, syms = collect_all_names(node.fun)
+    fun_refs, syms = collect_all_names(node.fun)
     clashes = refs & syms
     fun = node.fun
     if clashes:
         # TODO(tehrengruber): find a better way of generating new symbols in `name_map` that don't collide with each other. E.g. this must still work:
         # (lambda arg, arg_: (lambda arg_: ...)(arg))(a, b)  # noqa: ERA001 [commented-out-code]
         name_map: dict[str, str] = {}
+        reserved_names = refs | fun_refs | syms
 
         for sym in sorted(clashes):
-            name_map[sym] = ir_misc.unique_symbol(sym, refs | syms | {*name_map.values()})
+            name_map[sym] = ir_misc.unique_symbol(sym, reserved_names)
+            reserved_names.add(name_map[sym])
 
         # Let's rename the symbols (including params) of the function.
         # If we would like to preserve the original param names, we could alternatively
