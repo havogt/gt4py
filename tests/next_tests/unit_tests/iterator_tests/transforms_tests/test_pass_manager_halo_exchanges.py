@@ -332,3 +332,54 @@ def test_dynamic_vertical_shift_with_exchange_survives_fieldview() -> None:
     result = _run_driver("fieldview", _dynamic_vertical_shift_program(), _dynamic_exchange_halo())
     (exchange,) = _exchanges(result)
     assert _extent(exchange) == [("C2E",)]
+
+
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+def test_value_only_read_by_exchanges(extract_temporaries: bool) -> None:
+    def neighbors_of_neighbors(constant: float) -> itir.Expr:
+        return _stencil(constant, "E2C")(_stencil(constant, "C2E")("x"))
+
+    testee = _program(
+        im.let("x", _stencil(1.0, None)("a"))(
+            _stencil(2.0, "C2E", "C2E")(neighbors_of_neighbors(3.0), neighbors_of_neighbors(4.0))
+        )
+    )
+    result = _run_driver("common", testee, _halo(), extract_temporaries)
+    signatures = _exchange_signatures(result)
+    assert len(signatures) == len(set(signatures)) == 4
+
+
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+def test_copies_of_a_scan_start_at_the_same_level(extract_temporaries: bool) -> None:
+    scan = im.as_fieldop(im.scan(im.lambda_("s", "x")(im.plus("s", im.deref("x"))), True, 0.0, K))(
+        "a"
+    )
+    lower_levels = im.domain(common.GridType.UNSTRUCTURED, {K: (2, itir.InfinityLiteral.POSITIVE)})
+    neighbors_of_neighbors = _stencil(2.0, "E2C")(_stencil(1.0, "C2E")("v"))
+    field_type = ts.FieldType(dims=[Edge, K], dtype=float64)
+    testee = itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[im.sym("a", field_type), im.sym("out", field_type)],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=im.let("v", scan)(
+                    _stencil(3.0, None, None)(
+                        "v", im.concat_where(lower_levels, neighbors_of_neighbors, "v")
+                    )
+                ),
+                domain=im.domain(common.GridType.UNSTRUCTURED, {Edge: (0, 4), K: (0, 4)}),
+                target=im.ref("out"),
+            )
+        ],
+    )
+    result = _run_driver("common", testee, _halo(), extract_temporaries)
+    assert _exchanges(result)
+    scan_domains = [
+        domain_utils.SymbolicDomain.from_expr(node.fun.args[1]).ranges[K]
+        for node in result.pre_walk_values().if_isinstance(itir.FunCall)
+        if cpm.is_applied_as_fieldop(node) and cpm.is_call_to(node.fun.args[0], "scan")
+    ]
+    assert len(scan_domains) >= 2
+    assert set(map(str, scan_domains)) == {str(scan_domains[0])}

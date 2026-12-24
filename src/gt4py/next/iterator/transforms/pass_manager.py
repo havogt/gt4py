@@ -197,12 +197,6 @@ def apply_common_transforms(
         ir = extract_halo_exchanges.extract_halo_exchanges(
             ir, offset_provider_type=offset_provider_type, uids=uids
         )
-        ir = infer_domain.infer_program(
-            ir,
-            offset_provider=offset_provider,
-            symbolic_domain_sizes=symbolic_domain_sizes,
-            owned_domains=halo.owned_domains,
-        )
     ir = prune_empty_concat_where.prune_empty_concat_where(
         ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
     )

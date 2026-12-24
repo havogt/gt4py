@@ -139,7 +139,7 @@ def test_let_arguments_are_extracted_before_let_body() -> None:
     assert isinstance(first, itir.SetAt) and isinstance(second, itir.SetAt)
     assert first.expr.args[0] == im.ref("a")
     assert second.expr.args[0] == im.let("x", first.target)("x")
-    assert original.expr.args[0] == first.target
+    assert original.expr == second.target
 
 
 def test_enclosing_lets_include_only_transitive_dependencies() -> None:

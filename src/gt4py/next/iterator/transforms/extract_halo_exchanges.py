@@ -55,8 +55,10 @@ def _enclosing_lets(expr: itir.Expr, bindings: tuple[_Binding, ...]) -> itir.Exp
             groups.append((binding.group, []))
         groups[-1][1].append((binding.name, binding.value))
 
+    domain = expr.annex.domain
     for _, group_bindings in reversed(groups):
         expr = im.let(*group_bindings)(expr)
+        expr.annex.domain = domain
     return expr
 
 
@@ -106,7 +108,10 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
                 for param, arg in zip(node.fun.params, args, strict=True)
             )
             body = self.visit(node.fun.expr, bindings=(*bindings, *new_bindings), **kwargs)
-            return node.copy(update={"fun": node.fun.copy(update={"expr": body}), "args": args})
+            # a value only read by extracted exchanges is not read in the body anymore
+            refs = symbol_ref_utils.collect_symbol_refs(body)
+            used = [(b.name, b.value) for b in new_bindings if b.name in refs]
+            return im.let(*used)(body) if used else body
 
         type_ = node.type
         node = self.generic_visit(node, bindings=bindings, **kwargs)
@@ -117,7 +122,8 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
         assert isinstance(node.type, ts.TypeSpec)
         domain = _exchange_domain(node)
         arg = _enclosing_lets(node.args[0], bindings)
-        exchange = node.copy(update={"args": [arg, node.args[1]]})
+        exchange = im.call("halo_exchange")(arg, node.args[1])
+        exchange.annex.domain = domain
 
         as_tuple = lambda _, elements: tuple(elements)  # noqa: E731
         names = type_info.tree_map_type(
@@ -161,6 +167,9 @@ def extract_halo_exchanges(
 
     The statements are in the order of the exchanges in the expression, which does not depend on
     any domain. An exchange in a branch becomes unconditional.
+
+    Values bound by a `let` may be copied into several statements. All copies keep the inferred
+    domain, as the result of a scan depends on where it starts.
 
     Args:
         program: A domain-inferred program consisting of `SetAt` statements.
