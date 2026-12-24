@@ -524,7 +524,7 @@ class CollapseTuple(
                     # TODO(tehrengruber): This is potentially expensive. Store the used symbol refs in the annex.
                     if not reserved_refs:
                         reserved_refs = symbol_ref_utils.collect_symbol_refs(
-                            [*node.args, original_inner_expr]
+                            [*node.args, original_inner_expr], ignore_builtins=False
                         )
                     rename_map: dict[
                         str, ir.SymRef

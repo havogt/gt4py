@@ -296,6 +296,22 @@ def test_propagate_nested_let_collision_with_body(uids: utils.IDGeneratorPool):
     assert actual == expected
 
 
+def test_propagate_nested_let_collision_with_builtin(uids: utils.IDGeneratorPool):
+    # `cast_` is the first candidate for the new name of `cast`
+    body = im.plus(im.cast_("cast", "float64"), "a")
+    ir = im.let("a", im.let("cast", im.plus("b", 1.0))("cast"))(body)
+    expected = im.let("cast__", im.plus("b", 1.0))(im.let("a", "cast__")(body))
+    actual = CollapseTuple.apply(
+        ir,
+        remove_letified_make_tuple_elements=False,
+        enabled_transformations=CollapseTuple.Transformation.PROPAGATE_NESTED_LET,
+        allow_undeclared_symbols=True,
+        within_stencil=False,
+        uids=uids,
+    )
+    assert actual == expected
+
+
 def test_if_on_tuples_with_let(uids: utils.IDGeneratorPool):
     testee = im.let(
         "val", im.if_(im.ref("pred", "bool"), im.make_tuple(1, 2), im.make_tuple(3, 4))
