@@ -174,19 +174,19 @@ def _nested_local_ref(y):
     return (2 * y + 1) ** 2 + (2 * y + 1) - (2 * y) ** 2
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_same_local(carry: float64, x: float64) -> float64:
     t = x * 3.0
     return _local_named_like_local_of_caller(x) - t * t
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_same_local_and_parameter(carry: float64, x: float64) -> float64:
     t = x * 3.0
     return _nested_local_named_like_local_of_caller(x + 1.0) - t * t - x * x
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_same_local_two_calls(carry: float64, x: float64) -> float64:
     t = x * 3.0
     return (
@@ -302,17 +302,17 @@ def test_scalar_param_named_like_renamed_param_of_function(cartesian_case):
     )
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _accumulate(state: float64, x: float64) -> float64:
     return state + x
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_abc(state: float64, a: float64, b: float64, c: float64) -> float64:
     return 0.5 * state + a - b * c
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_bac(state: float64, b: float64, a: float64, c: float64) -> float64:
     return 0.5 * state + a - b * c
 
@@ -338,7 +338,7 @@ def _arg_named_like_carry(
     return _scan_abc(state, _accumulate(x), y * y)
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_ua(carry: float64, u: float64, a: float64) -> float64:
     return carry + 100.0 * u + a
 
@@ -375,7 +375,7 @@ def test_scan_operator_argument_names(cartesian_case, testee):
     cases.verify(cartesian_case, testee, *fields, out=out, ref=ref)
 
 
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_param_named_like_builtin(state: float64, log: float64) -> float64:
     t = log + log
     return state + t * t * log
@@ -387,7 +387,7 @@ def _param_named_like_builtin(a: cases.IKFloatField, b: cases.IKFloatField) -> c
 
 
 # `cast_` is the name of a builtin of the iterator IR
-@gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+@gtx.scan_operator(range=(KDim, 0, 4), forward=True, init=0.0)
 def _scan_param_named_cast(state: float64, cast: float64) -> float64:
     cast = cast + cast
     return state + cast * cast * cast / 4.0
