@@ -261,8 +261,9 @@ class ConstantFolding(rewriting.UnchangedNodeTranslator):
         """
         Fold constant expressions.
 
-        The input is not modified. The result shares unchanged subtrees with it and is the input
-        itself if nothing changed, except that the result would lack types that the input has.
+        The input is not modified, but the result can share nodes with it. An expression to which
+        the result is equal, including domains, is returned as is and keeps its types. Otherwise,
+        each `minus` in it is rebuilt and loses its type.
         """
         return cls().visit(node)
 

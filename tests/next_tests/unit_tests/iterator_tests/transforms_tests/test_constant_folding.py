@@ -309,3 +309,25 @@ def test_infinity_plus_infinity_raises():
         constant_folding.ConstantFolding.apply(
             im.plus(itir.InfinityLiteral.POSITIVE, itir.InfinityLiteral.POSITIVE)
         )
+
+
+@pytest.mark.parametrize(
+    "testee, expected",
+    [
+        # `canonicalize_minus`, `fold_neutral_op` before `fold_arithmetic_builtins`, which promotes
+        (im.minus(im.literal("2", "uint64"), im.literal("0", "int64")), im.literal("2", "uint64")),
+        (im.plus(im.literal("1", "int32"), im.literal("0", "int64")), im.literal("1", "int32")),
+    ],
+    ids=str,
+)
+def test_rule_order(testee, expected):
+    assert constant_folding.ConstantFolding.apply(testee) == expected
+
+
+def test_minus_in_changed_expression_loses_type():
+    minus = im.minus("a", "b")
+    minus.type = float_type
+    actual = constant_folding.ConstantFolding.apply(im.make_tuple(minus, im.plus(1, 1)))
+    assert actual == im.make_tuple(im.minus("a", "b"), 2)
+    assert actual.args[0].type is None
+    assert minus.type == float_type
