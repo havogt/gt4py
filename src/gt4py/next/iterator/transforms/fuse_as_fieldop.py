@@ -17,7 +17,7 @@ from typing import Optional
 
 from gt4py import eve
 from gt4py.next import common, utils
-from gt4py.next.iterator import ir as itir
+from gt4py.next.iterator import builtins, ir as itir
 from gt4py.next.iterator.ir_utils import (
     common_pattern_matcher as cpm,
     domain_utils,
@@ -31,6 +31,7 @@ from gt4py.next.iterator.transforms import (
     inline_lambdas,
     inline_lifts,
     merge_let,
+    symbol_ref_utils,
     trace_shifts,
 )
 from gt4py.next.iterator.type_system import inference as type_inference
@@ -105,15 +106,20 @@ def _deduplicate_as_fieldop_args(
 
 
 def _prettify_as_fieldop_args(
-    args: dict[str, itir.Expr], stencil_body: itir.Expr
+    args: dict[str, itir.Expr], stencil_body: itir.Expr, scan_carry: set[str]
 ) -> tuple[dict[str, itir.Expr], itir.Expr]:
+    captured_names = set(symbol_ref_utils.collect_symbol_refs(stencil_body)) - args.keys()
+    kept_names = {name for name, arg in args.items() if not isinstance(arg, itir.SymRef)}
+    # the carry is a parameter of the scan pass even if the body does not refer to it
+    reserved_names = captured_names | kept_names | builtins.BUILTINS | scan_carry
+
     new_args: dict[str, itir.Expr] = {}
     remap_table: dict[str, str] = {}
     for name, arg in args.items():
         if isinstance(arg, itir.SymRef):
-            assert arg.id not in new_args  # ensured by deduplication
-            new_args[arg.id] = arg
-            remap_table[name] = arg.id
+            new_name = ir_misc.unique_symbol(arg.id, reserved_names | new_args.keys())
+            new_args[new_name] = arg
+            remap_table[name] = new_name
         else:
             new_args[name] = arg
 
@@ -171,7 +177,12 @@ def fuse_as_fieldop(
             new_args = _merge_arguments(new_args, {stencil_param.id: arg})
 
     new_args, new_stencil_body = _deduplicate_as_fieldop_args(new_args, new_stencil_body)
-    new_args, new_stencil_body = _prettify_as_fieldop_args(new_args, new_stencil_body)
+    scan_carry = (
+        {str(expr.fun.args[0].args[0].params[0].id)}  # type: ignore[attr-defined]  # ensured by `is_call_to`
+        if cpm.is_call_to(expr.fun.args[0], "scan")
+        else set()
+    )
+    new_args, new_stencil_body = _prettify_as_fieldop_args(new_args, new_stencil_body, scan_carry)
 
     stencil = im.lambda_(*new_args.keys())(new_stencil_body)
     new_stencil = restore_scan(stencil)
