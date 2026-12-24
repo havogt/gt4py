@@ -178,7 +178,7 @@ def _settle(program: itir.Program, groups: dict[str, _Group]) -> itir.Program:
 
 def _dynamically_read_args(program: itir.Program) -> Iterator[itir.Expr]:
     for node in program.pre_walk_values().if_isinstance(itir.FunCall):
-        if cpm.is_applied_as_fieldop(node) and not cpm.is_applied_scan(node):
+        if cpm.is_applied_as_fieldop(node):
             shifts = trace_shifts.trace_stencil(node.fun.args[0], num_args=len(node.args))
             for arg, arg_shifts in zip(node.args, shifts, strict=True):
                 if any(trace_shifts.Sentinel.VALUE in shift for shift in arg_shifts):
@@ -188,6 +188,9 @@ def _dynamically_read_args(program: itir.Program) -> Iterator[itir.Expr]:
 def _computed_dynamic_reads(program: itir.Program) -> Iterator[itir.Expr]:
     """Arguments read through a dynamic shift that are not an input or a temporary."""
     fields = {param.id for param in program.params} | {tmp.id for tmp in program.declarations}
+    for node in program.pre_walk_values().if_isinstance(itir.FunCall):
+        if cpm.is_let(node):
+            fields -= {param.id for param in node.fun.params}  # possibly shadowed
     for arg in _dynamically_read_args(program):
         if not (isinstance(arg, itir.SymRef) and arg.id in fields):
             yield arg

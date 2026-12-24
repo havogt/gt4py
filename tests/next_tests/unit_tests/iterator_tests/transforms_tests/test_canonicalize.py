@@ -105,6 +105,19 @@ def scan(range_: itir.Expr) -> itir.Expr:
     return im.as_fieldop(scan_stencil, range_)
 
 
+scan_at = im.as_fieldop(
+    im.scan(
+        im.lambda_("carry", "it", "o")(
+            im.plus("carry", im.deref(im.shift(im.cartesian_offset(KDim), im.deref("o"))("it")))
+        ),
+        True,
+        0.0,
+        KDim,
+    ),
+    k_domain(0, 9),
+)
+
+
 # on levels 3 to 8 neither of the regions selects `x`
 exposed_dead_binding = im.let("x", scan(k_domain(0, 9))("a"))(
     plus(im.concat_where(k_domain(NEG_INF, 3), "x", "b"), im.concat_where(k_domain(3, 9), "a", "x"))
@@ -149,6 +162,10 @@ PROGRAMS = {
     "two_dynamic_reads": im.let("c", times("a", "b"))(
         plus(read_at("c", "off"), read_at("c", im.op_as_fieldop("plus")("off", 1)))
     ),
+    "dynamic_read_by_scan": scan_at(times("a", "b"), "off"),
+    "dynamic_read_by_scan_and_map": im.let("c", times("a", "b"))(plus(scan_at("c", "off"), "c")),
+    # `b` is the name of a parameter, but the value read is computed
+    "dynamic_read_of_shadowing_name": im.let("b", times("a", "b"))(plus(read_at("b", "off"), "b")),
 }
 
 
