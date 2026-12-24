@@ -387,7 +387,6 @@ def _canonicalized_in_prefix(
         offset_provider={},
         symbolic_domain_sizes=None,
         uids=utils.IDGeneratorPool(),
-        fold_constants=True,
     )
     # the frontend puts a hash of the mask into the name of its symbol
     names: dict[str, str] = {}
