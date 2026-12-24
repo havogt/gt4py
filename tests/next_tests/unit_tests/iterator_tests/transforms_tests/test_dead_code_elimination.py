@@ -13,6 +13,7 @@ from gt4py.next.type_system import type_specifications as ts
 from gt4py.next.iterator.ir_utils import ir_makers as im
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.transforms import dead_code_elimination, infer_domain
+from gt4py.next.iterator.type_system import inference as type_inference
 
 from next_tests.unit_tests.iterator_tests.transforms_tests.utils import metadata
 
@@ -170,3 +171,17 @@ def test_chain_of_conditions(length):
     for _ in range(length):
         expected = im.op_as_fieldop("plus")(expected, "inp2")
     assert result == program_factory(expected)
+
+
+def test_type_of_iterator_with_dead_use():
+    stencil = im.lambda_("it")(im.let("unused", im.deref("it"))(1))
+    program = type_inference.infer(
+        program_factory(
+            im.tuple_get(1, im.make_tuple(im.as_fieldop(stencil)("inp1"), "inp2")),
+        ),
+        offset_provider_type={},
+    )
+    result = dead_code_elimination.dead_code_elimination(
+        program, uids=utils.IDGeneratorPool(), offset_provider_type={}
+    )
+    assert result == program_factory(im.ref("inp2"))
