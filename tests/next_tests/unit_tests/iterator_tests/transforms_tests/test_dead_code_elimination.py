@@ -121,7 +121,7 @@ def test_folding_in_second_round(uids: utils.IDGeneratorPool):
         im.lambda_("a", "b")(
             im.maximum(
                 im.plus(im.call("neg")(im.deref("a")), im.deref("b")),
-                im.deref("b"),
+                im.minus(im.deref("b"), im.deref("a")),
             )
         )
     )("inp1", "inp2")
