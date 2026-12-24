@@ -125,3 +125,19 @@ def test_keep_binding_with_name_of_parameter():
     )
 
     assert inline_scan_domains(_program(testee)).body[0].expr == testee
+
+
+def test_inline_bound_of_shared_node_in_different_scopes():
+    # the same node refers to a different `start` in each operand
+    shared = im.let("s", im.plus("start", 1))(im.as_fieldop(scan, _k_domain("s", 9))("inp"))
+    testee = im.op_as_fieldop("plus")(
+        im.let("start", im.plus("n", 2))(shared), im.let("start", im.plus("n", 3))(shared)
+    )
+    expected = im.op_as_fieldop("plus")(
+        *(
+            im.as_fieldop(scan, _k_domain(im.plus(im.plus("n", offset), 1), 9))("inp")
+            for offset in (2, 3)
+        )
+    )
+
+    assert inline_scan_domains(_program(testee)).body[0].expr == expected

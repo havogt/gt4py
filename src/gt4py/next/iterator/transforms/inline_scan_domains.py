@@ -17,11 +17,13 @@ from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm
 from gt4py.next.iterator.transforms import inline_lambdas, symbol_ref_utils
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass
 class _Binding:
     param: itir.Sym
     value: itir.Expr
     scope: _Scope  # of `value`
+    #: Not a property of `param`: a `let` shared by two scopes can refer to different symbols.
+    is_collected: bool = False
 
 
 #: Maps the name of each visible let-bound symbol to its binding.
@@ -44,7 +46,8 @@ class _ScanDomainBindings(eve.NodeVisitor):
     def _add_refs(self, expr: itir.Expr, scope: _Scope) -> None:
         for ref in symbol_ref_utils.collect_symbol_refs(expr):
             binding = scope.get(ref)
-            if binding is not None and id(binding.param) not in self.params:
+            if binding is not None and not binding.is_collected:
+                binding.is_collected = True
                 self.params.add(id(binding.param))
                 self._add_refs(binding.value, binding.scope)
 
