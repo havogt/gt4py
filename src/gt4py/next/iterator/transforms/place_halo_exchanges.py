@@ -55,9 +55,10 @@ class HaloDescription:
 class InfeasibleHaloExchangeError(ValueError):
     """No placement of halo exchanges makes all reads valid."""
 
-    def __init__(self, input_name: str, chain: Chain) -> None:
+    def __init__(self, input_name: str | None, chain: Chain) -> None:
+        value = "a computed value without inputs" if input_name is None else f"input '{input_name}'"
         super().__init__(
-            f"No placement of halo exchanges is valid: input '{input_name}' is read at the end of "
+            f"No placement of halo exchanges is valid: {value} is read at the end of "
             f"the chain {chain}, where it is not available."
         )
         self.input_name = input_name
@@ -288,7 +289,6 @@ class _PlacementSearch:
         unserved = self._unserved(self._demands(frozenset(), frozenset()), frozenset(), frozenset())
         assert unserved is not None
         input_name = self.graph.values[unserved[0]].input_name
-        assert input_name is not None
         raise InfeasibleHaloExchangeError(input_name, unserved[1])
 
     def _extend(self, exchanged: frozenset[int], excluded: frozenset[int]) -> None:
@@ -364,7 +364,7 @@ class _PlacementSearch:
             (index, chain): demand.num_candidates
             + self._is_candidate(index, chain, exchanged, excluded)
             for index, value in enumerate(self.graph.values)
-            if index in exchanged or value.input_name is not None
+            if index in exchanged or not value.reads
             for chain, demand in demands[index].items()
             if not self._is_reachable(None if index in exchanged else value.input_name, chain)
         }
@@ -492,7 +492,8 @@ def place_halo_exchanges(
     The placement depends on the program and the answers of `is_available` only. It is the same
     on all ranks if these are. Common subexpressions are merged by equality, so programs that
     differ between ranks in literals, such as static domains and `concat_where` conditions, may
-    get different placements.
+    get different placements. Values are computed on halo points, too, so the conditions of a
+    `concat_where` must select the same branch there as on the rank that owns the point.
 
     Args:
         program: A single `SetAt` without halo exchanges. Function definitions must be inlined,

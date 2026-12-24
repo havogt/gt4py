@@ -15,6 +15,7 @@ from gt4py.next.iterator.transforms import (
     concat_where,
     dead_code_elimination,
     expand_tuple_maps,
+    extract_halo_exchanges,
     fuse_as_fieldop,
     global_tmps,
     infer_domain,
@@ -176,13 +177,13 @@ def apply_common_transforms(
     ir = dead_code_elimination.dead_code_elimination(
         ir, uids=uids, offset_provider_type=offset_provider_type
     )  # domain inference does not support dead-code
+    ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
+        ir, offset_provider_type=offset_provider_type, uids=uids
+    )  # domain inference does not support dynamic offsets yet
     if halo is not None:
         ir = place_halo_exchanges.place_halo_exchanges(
             ir, offset_provider_type=offset_provider_type, uids=uids, halo=halo
         )
-    ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
-        ir, offset_provider_type=offset_provider_type, uids=uids
-    )  # domain inference does not support dynamic offsets yet
     ir = infer_domain_ops.InferDomainOps.apply(ir)
     ir = concat_where.canonicalize_domain_argument(ir)
 
@@ -192,11 +193,19 @@ def apply_common_transforms(
         symbolic_domain_sizes=symbolic_domain_sizes,
         owned_domains=halo.owned_domains if halo is not None else None,
     )
-    # Every rank must participate in exchanges, even in branches empty on this rank.
-    if halo is None:
-        ir = prune_empty_concat_where.prune_empty_concat_where(
-            ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
+    if halo is not None:
+        ir = extract_halo_exchanges.extract_halo_exchanges(
+            ir, offset_provider_type=offset_provider_type, uids=uids
         )
+        ir = infer_domain.infer_program(
+            ir,
+            offset_provider=offset_provider,
+            symbolic_domain_sizes=symbolic_domain_sizes,
+            owned_domains=halo.owned_domains,
+        )
+    ir = prune_empty_concat_where.prune_empty_concat_where(
+        ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
+    )
     ir = remove_broadcast.RemoveBroadcast.apply(ir)
 
     ir = concat_where.transform_to_as_fieldop(ir)
@@ -305,13 +314,13 @@ def apply_fieldview_transforms(
     ir = dead_code_elimination.dead_code_elimination(
         ir, offset_provider_type=offset_provider_type, uids=uids
     )
+    ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
+        ir, offset_provider_type=offset_provider_type, uids=uids
+    )  # domain inference does not support dynamic offsets yet
     if halo is not None:
         ir = place_halo_exchanges.place_halo_exchanges(
             ir, offset_provider_type=offset_provider_type, uids=uids, halo=halo
         )
-    ir = inline_dynamic_shifts.InlineDynamicShifts.apply(
-        ir, offset_provider_type=offset_provider_type, uids=uids
-    )  # domain inference does not support dynamic offsets yet
 
     ir = infer_domain_ops.InferDomainOps.apply(ir)
     ir = concat_where.canonicalize_domain_argument(ir)

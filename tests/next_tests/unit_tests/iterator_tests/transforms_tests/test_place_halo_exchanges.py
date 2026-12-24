@@ -100,7 +100,10 @@ def _program(
 
 
 def _stencil(
-    constant: float, *steps: str | None, num_results: int = 1
+    constant: float,
+    *steps: str | None,
+    num_results: int = 1,
+    domain: common.Dimension | None = None,
 ) -> Callable[..., itir.FunCall]:
     args = [f"a{i}" for i in range(len(steps))]
     result: itir.Expr = im.literal_from_value(constant)
@@ -108,7 +111,10 @@ def _stencil(
         result = im.plus(result, im.deref(arg if step is None else im.shift(step, 0)(arg)))
     if num_results > 1:
         result = im.make_tuple(*(im.plus(result, float(i)) for i in range(num_results)))
-    return im.as_fieldop(im.lambda_(*args)(result))
+    domain_expr = (
+        im.domain(common.GridType.UNSTRUCTURED, {domain: (0, 1)}) if domain is not None else None
+    )
+    return im.as_fieldop(im.lambda_(*args)(result), domain_expr)
 
 
 def _up_to(length: int, **input_length: int) -> IsAvailable:
@@ -200,6 +206,9 @@ def _owned_accesses(accesses: _Accesses) -> _Accesses:
     return frozenset({()}) if accesses else accesses
 
 
+_CONSTANT_PREFIX = "__constant_without_reads_"
+
+
 def _trace_accesses(expr: itir.Expr, accesses: _Accesses) -> _AccessesBySymbol:
     if isinstance(expr, itir.SymRef):
         return {str(expr.id): accesses}
@@ -214,6 +223,16 @@ def _trace_accesses(expr: itir.Expr, accesses: _Accesses) -> _AccessesBySymbol:
                 (*outer_chain, *_shift_chain(shift)) for outer_chain in outer for shift in shifts
             )
             result = _merge_accesses(result, _trace_accesses(arg, shifted))
+        if (
+            not result
+            and expr.type is not None
+            and any(
+                dim.kind == common.DimensionKind.HORIZONTAL
+                for element in type_info.primitive_constituents(expr.type)
+                for dim in type_info.extract_dims(element)
+            )
+        ):
+            result[f"{_CONSTANT_PREFIX}{id(expr)}"] = accesses
         return result
     if cpm.is_let(expr):
         body_accesses = _trace_accesses(expr.fun.expr, accesses)
@@ -293,6 +312,13 @@ def _violations(program: itir.Program, is_available: IsAvailable) -> list[_Viola
         for chain in sorted(_flatten_accesses(accesses.get(str(param.id), frozenset())))
         if chain and not _available_on_whole_chain(is_available, str(param.id), chain)
     ]
+    violations.extend(
+        _Violation(name, chain, "computed value not available")
+        for name, demanded in accesses.items()
+        if name.startswith(_CONSTANT_PREFIX)
+        for chain in sorted(_flatten_accesses(demanded))
+        if chain and not _available_on_whole_chain(is_available, None, chain)
+    )
     for label, extent in labeler.extents.items():
         violations.extend(
             _Violation(label, chain, "extent not in the local halo")
@@ -510,6 +536,17 @@ def test_infeasible() -> None:
     assert (exc_info.value.input_name, exc_info.value.chain) == ("a", ("C2E",))
 
 
+def test_unread_computed_value_is_not_silently_accepted() -> None:
+    constant = _stencil(1.0, domain=Edge)()
+    testee = _program(_stencil(2.0, "C2E")(constant), {}, (Cell,))
+
+    with pytest.raises(
+        InfeasibleHaloExchangeError, match="computed value without inputs"
+    ) as exc_info:
+        _place(testee, _up_to(0))
+    assert (exc_info.value.input_name, exc_info.value.chain) == (None, ("C2E",))
+
+
 def test_points_on_the_way_must_be_in_the_local_halo() -> None:
     testee = _program(
         _stencil(3.0, "C2E")(_stencil(2.0, "E2C")(_stencil(1.0, "C2E")("a"))),
@@ -572,7 +609,7 @@ class _RandomCase:
         for i in range(self.num_inputs + self.num_computed):
             dim = rng.choice([Cell, Edge, Vertex])
             reads = []
-            if i >= self.num_inputs:
+            if i >= self.num_inputs and rng.random() >= 0.2:
                 for _ in range(rng.choice([1, 2, 2, 3])):
                     source = rng.randrange(max(0, i - 4), i)
                     steps = [n for n, dims in OFFSETS.items() if dims == (dim, self.dims[source])]
@@ -581,9 +618,6 @@ class _RandomCase:
                     if steps:
                         element = rng.randrange(self.num_fields[source])
                         reads.append((source, element, rng.choice(steps)))
-                if not reads:
-                    source, dim = i - 1, self.dims[i - 1]
-                    reads.append((source, 0, None))
             self.dims.append(dim)
             self.num_fields.append(1 if i < self.num_inputs else rng.choice([1, 1, 1, 2]))
             self.reads.append(reads)
@@ -605,7 +639,10 @@ class _RandomCase:
         expr: itir.Expr = im.make_tuple(*(self._ref(o, 0) for o in self.outputs))
         for i in reversed(range(self.num_inputs, len(self.dims))):
             stencil = _stencil(
-                float(i), *(step for _, _, step in self.reads[i]), num_results=self.num_fields[i]
+                float(i),
+                *(step for _, _, step in self.reads[i]),
+                num_results=self.num_fields[i],
+                domain=self.dims[i] if not self.reads[i] else None,
             )
             expr = im.let(f"v{i}", stencil(*(self._ref(s, e) for s, e, _ in self.reads[i])))(expr)
         params = {
@@ -632,8 +669,9 @@ class _RandomCase:
             for source, _, step in self.reads[i]:
                 needed[source] |= {(*c, step) if step else c for c in computed_at}
         for i, chains in enumerate(needed):
-            name = None if i in exchanged else f"v{i}"
-            if (i in exchanged or i < self.num_inputs) and not all(
+            is_computed_constant = i >= self.num_inputs and not self.reads[i]
+            name = None if i in exchanged or is_computed_constant else f"v{i}"
+            if (i in exchanged or i < self.num_inputs or is_computed_constant) and not all(
                 self.is_available(name, c)
                 and all(self.is_available(None, c[:length]) for length in range(1, len(c)))
                 for c in chains

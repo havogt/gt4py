@@ -27,12 +27,16 @@ from gt4py.next.type_system import type_specifications as ts
 
 Cell = common.Dimension("Cell")
 Edge = common.Dimension("Edge")
+K = common.Dimension("K", kind=common.DimensionKind.VERTICAL)
 C2EDim = common.Dimension("C2E", kind=common.DimensionKind.LOCAL)
 E2CDim = common.Dimension("E2C", kind=common.DimensionKind.LOCAL)
 
 float64 = ts.ScalarType(kind=ts.ScalarKind.FLOAT64)
+int32 = ts.ScalarType(kind=ts.ScalarKind.INT32)
 EDGE_FIELD = ts.FieldType(dims=[Edge], dtype=float64)
 CELL_FIELD = ts.FieldType(dims=[Cell], dtype=float64)
+EDGE_K_FIELD = ts.FieldType(dims=[Edge, K], dtype=float64)
+CELL_K_INT_FIELD = ts.FieldType(dims=[Cell, K], dtype=int32)
 
 OFFSET_PROVIDER = {
     "C2E": constructors.as_connectivity(
@@ -180,3 +184,151 @@ def test_value_read_twice_is_exchanged_once(driver: str) -> None:
 def test_no_halo_description_inserts_no_exchange(driver: str) -> None:
     result = _run_driver(driver, _chain_program(), None)
     assert _exchanges(result) == []
+
+
+def _rank_program(stops: tuple[int, int, int], kind: str) -> itir.Program:
+    if kind == "inputs":
+        args = [im.ref(name) for name in "abc"]
+    else:
+        assert kind == "computed"
+        args = [im.as_fieldop(im.lambda_("y")(im.plus(im.deref("y"), 1.0)))("a")] * 3
+    expr = im.make_tuple(
+        *(
+            im.as_fieldop(
+                im.lambda_("x")(
+                    im.multiplies_(
+                        float(i + 1),
+                        im.plus(
+                            im.deref(im.shift("C2E", 0)("x")),
+                            im.deref(im.shift("C2E", 1)("x")),
+                        ),
+                    )
+                )
+            )(arg)
+            for i, arg in enumerate(args)
+        )
+    )
+    return itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[
+            *(im.sym(name, EDGE_FIELD) for name in "abc"),
+            im.sym("out", ts.TupleType(types=[CELL_FIELD] * 3)),
+        ],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=expr,
+                domain=im.make_tuple(
+                    *(im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, stop)}) for stop in stops)
+                ),
+                target=im.ref("out"),
+            )
+        ],
+    )
+
+
+def _exchange_signatures(program: itir.Program) -> list[tuple[str, tuple[Chain, ...]]]:
+    return [(str(exchange.args[0]), tuple(_extent(exchange))) for exchange in _exchanges(program)]
+
+
+@pytest.mark.parametrize("kind", ["inputs", "computed"])
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+def test_exchange_statements_are_rank_independent(kind: str, extract_temporaries: bool) -> None:
+    halo = HaloDescription(
+        is_available=lambda name, chain: name is None and len(chain) <= 1,
+        owned_domains=_domain().ranges,
+    )
+    results = [
+        _run_driver(
+            "common",
+            _rank_program(stops, kind),
+            halo,
+            extract_temporaries=extract_temporaries,
+        )
+        for stops in ((2, 4, 2), (2, 2, 2))
+    ]
+    signatures = [_exchange_signatures(result) for result in results]
+
+    assert signatures[0] == signatures[1]
+    assert len(signatures[0]) == (3 if kind == "inputs" else 1)
+    assert len(set(signatures[0])) == len(signatures[0])
+    for result in results:
+        exchange_statements = [
+            stmt
+            for stmt in result.body
+            if isinstance(stmt, itir.SetAt) and cpm.is_call_to(stmt.expr, "halo_exchange")
+        ]
+        assert len(exchange_statements) == len(_exchanges(result))
+
+
+def _dynamic_vertical_shift_program() -> itir.Program:
+    producer = im.as_fieldop(im.lambda_("x")(im.deref("x")))("a")
+    consumer = im.as_fieldop(
+        im.lambda_("p", "d")(
+            im.plus(
+                im.deref(im.shift("C2E", 0)("p")),
+                im.deref(
+                    im.shift("C2E", 0)(im.shift(im.cartesian_offset(K, K), im.deref("d"))("p"))
+                ),
+            )
+        )
+    )
+    return itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[
+            im.sym("a", EDGE_K_FIELD),
+            im.sym("d", CELL_K_INT_FIELD),
+            im.sym("out", ts.FieldType(dims=[Cell, K], dtype=float64)),
+        ],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=consumer(producer, "d"),
+                domain=im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, 4), K: (0, 4)}),
+                target=im.ref("out"),
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("driver", "extract_temporaries"),
+    [("common", False), ("common", True), ("fieldview", False)],
+)
+def test_dynamic_vertical_shift_of_computed_value_without_required_exchange(
+    driver: str, extract_temporaries: bool
+) -> None:
+    result = _run_driver(driver, _dynamic_vertical_shift_program(), _halo(), extract_temporaries)
+    assert _exchanges(result) == []
+
+
+def _dynamic_exchange_halo() -> HaloDescription:
+    def is_available(name: str | None, chain: Chain) -> bool:
+        if len(chain) > 1:
+            return False
+        if name == "a" and len(chain) == 1:
+            return False
+        return True
+
+    return HaloDescription(is_available=is_available, owned_domains=_domain().ranges)
+
+
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+def test_dynamic_vertical_shift_with_exchange_has_unknown_domain(
+    extract_temporaries: bool,
+) -> None:
+    with pytest.raises(NotImplementedError, match=r"unknown domain.*dynamic offset"):
+        _run_driver(
+            "common",
+            _dynamic_vertical_shift_program(),
+            _dynamic_exchange_halo(),
+            extract_temporaries,
+        )
+
+
+def test_dynamic_vertical_shift_with_exchange_survives_fieldview() -> None:
+    result = _run_driver("fieldview", _dynamic_vertical_shift_program(), _dynamic_exchange_halo())
+    (exchange,) = _exchanges(result)
+    assert _extent(exchange) == [("C2E",)]
