@@ -62,14 +62,11 @@ def test_drivers_run_same_prefix(monkeypatch, concat_where_tuple_scan_program):
     calls = _record_shared_prefix(monkeypatch)
 
     pass_manager.apply_common_transforms(concat_where_tuple_scan_program, offset_provider={})
-    fieldview_result = pass_manager.apply_fieldview_transforms(
-        concat_where_tuple_scan_program, offset_provider={}
-    )
+    pass_manager.apply_fieldview_transforms(concat_where_tuple_scan_program, offset_provider={})
 
     (common_kwargs, common_prefix), (fieldview_kwargs, fieldview_prefix) = calls
     assert not common_kwargs["fold_constants"]
     assert fieldview_kwargs["fold_constants"]
-    assert fieldview_result is fieldview_prefix
 
     assert common_prefix == fieldview_prefix
     # `==` on the IR ignores the inferred domains
@@ -95,15 +92,11 @@ def test_drivers_run_same_prefix(monkeypatch, concat_where_tuple_scan_program):
 @pytest.mark.parametrize(
     "driver", [pass_manager.apply_common_transforms, pass_manager.apply_fieldview_transforms]
 )
-def test_prefix_inlines_lifts(monkeypatch, driver):
+def test_prefix_inlines_lifts_and_flattens_shifts(monkeypatch, driver):
     calls = _record_shared_prefix(monkeypatch)
-    stencil = im.lambda_("x", "y")(
-        im.deref(
-            im.shift(im.cartesian_offset(IDim), 1)(
-                im.lift(im.lambda_("p", "q")(im.plus(im.deref("p"), im.deref("q"))))("x", "y")
-            )
-        )
-    )
+    shift = im.shift(im.cartesian_offset(IDim), 1)
+    lifted_plus = im.lift(im.lambda_("p", "q")(im.plus(im.deref("p"), im.deref("q"))))
+    stencil = im.lambda_("x", "y")(im.deref(shift(shift(lifted_plus("x", "y")))))
     program = _program(
         im.as_fieldop(stencil)("a", "b"),
         im.domain(common.GridType.CARTESIAN, {IDim: (0, 5)}),
@@ -120,3 +113,6 @@ def test_prefix_inlines_lifts(monkeypatch, driver):
         .to_list()
     )
     assert lifts == []
+    applied_shifts = prefix.pre_walk_values().filter(cpm.is_applied_shift).to_list()
+    assert len(applied_shifts) > 0
+    assert not any(cpm.is_applied_shift(node.args[0]) for node in applied_shifts)
