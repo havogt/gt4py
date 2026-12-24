@@ -17,13 +17,14 @@ from gt4py import eve
 from gt4py.next import common, utils
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, ir_makers as im
+from gt4py.next.iterator.transforms.constant_folding import ConstantFolding
 from gt4py.next.iterator.transforms.place_halo_exchanges import Chain
 from gt4py.next.iterator.type_system import inference as type_inference
 from gt4py.next.type_system import type_specifications as ts
 
 
-#: A let binding in scope at an exchange: the name and its (rewritten) value.
-_ScopeEntry = tuple[str, itir.Expr]
+#: A let in scope at an exchange: the names it binds and their (rewritten) values.
+_Let = tuple[tuple[str, itir.Expr], ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,7 +63,7 @@ class _PendingExchange:
     arg: itir.Expr
     extent: tuple[Chain, ...]
     type: ts.TypeSpec
-    scope: list[_ScopeEntry]
+    scope: list[_Let]
 
 
 def _child_nodes(node: eve.concepts.Node) -> Iterable[eve.concepts.Node]:
@@ -133,17 +134,19 @@ def _owned_domain(
 
 @dataclasses.dataclass
 class _RestrictToOwned(eve.NodeTranslator):
-    """Replace the horizontal ranges of a SetAt domain by the owned ranges."""
+    """Intersect the horizontal ranges of a SetAt domain with the owned ranges."""
 
     owned_domains: Mapping[common.Dimension, itir.Expr]
 
     def visit_FunCall(self, node: itir.FunCall) -> itir.Expr:
         if cpm.is_call_to(node, "named_range"):
-            axis = node.args[0]
+            axis, start, stop = node.args
             assert isinstance(axis, itir.AxisLiteral)
             if axis.kind == common.DimensionKind.HORIZONTAL:
                 dim = common.Dimension(axis.value, kind=axis.kind)
-                return im.named_range(axis, im.literal_from_value(0), self.owned_domains[dim])
+                start = im.maximum(start, im.literal_from_value(0))
+                stop = im.maximum(start, im.minimum(stop, self.owned_domains[dim]))
+                return ConstantFolding.apply(im.named_range(axis, start, stop))  # type: ignore[return-value]  # folding an `Expr` gives an `Expr`
         return self.generic_visit(node)
 
 
@@ -154,7 +157,7 @@ class _Rewriter:
         self.uids = uids
         self.pending: list[_PendingExchange] = []
 
-    def rewrite(self, expr: itir.Expr, scope: list[_ScopeEntry]) -> itir.Expr:
+    def rewrite(self, expr: itir.Expr, scope: list[_Let]) -> itir.Expr:
         if not isinstance(expr, itir.FunCall):
             return expr
         if cpm.is_call_to(expr, "halo_exchange"):
@@ -162,8 +165,12 @@ class _Rewriter:
         if isinstance(expr.fun, itir.Lambda):
             # a let: the arguments are evaluated in the enclosing scope, the body with them bound
             values = [self.rewrite(value, scope) for value in expr.args]
-            inner = scope + [
-                (str(param.id), value) for param, value in zip(expr.fun.params, values, strict=True)
+            inner = [
+                *scope,
+                tuple(
+                    (str(param.id), value)
+                    for param, value in zip(expr.fun.params, values, strict=True)
+                ),
             ]
             body = self.rewrite(expr.fun.expr, inner)
             if body is expr.fun.expr and all(
@@ -177,7 +184,7 @@ class _Rewriter:
             return expr
         return itir.FunCall(fun=fun, args=args)
 
-    def _exchange(self, node: itir.FunCall, scope: list[_ScopeEntry]) -> itir.Expr:
+    def _exchange(self, node: itir.FunCall, scope: list[_Let]) -> itir.Expr:
         arg, extent = node.args
         assert isinstance(extent, itir.FunCall)
         chains = [
@@ -201,24 +208,16 @@ class _Rewriter:
         return im.ref(name)
 
 
-def _nested_lets(bindings: Sequence[_ScopeEntry], expr: itir.Expr) -> itir.Expr:
-    for name, value in reversed(bindings):
-        expr = im.let(name, value)(expr)
+def _close(expr: itir.Expr, scope: Sequence[_Let]) -> itir.Expr:
+    """Wrap the expression in the lets of the scope it reads, directly or transitively."""
+    free = _free_symbols(expr)
+    for let in reversed(scope):
+        used = [(name, value) for name, value in let if name in free]
+        if used:
+            expr = im.let(*used)(expr)
+            free -= {name for name, _ in used}
+            free = free.union(*(_free_symbols(value) for _, value in used))
     return expr
-
-
-def _closure(expr: itir.Expr, scope: list[_ScopeEntry]) -> list[_ScopeEntry]:
-    """The let bindings of the scope the expression reads, directly or transitively."""
-    positions = {name: index for index, (name, _) in enumerate(scope)}
-    needed: set[str] = set()
-    todo = _free_symbols(expr)
-    while todo:
-        name = todo.pop()
-        if name in needed or name not in positions:
-            continue
-        needed.add(name)
-        todo |= _free_symbols(scope[positions[name]][1])
-    return [binding for binding in scope if binding[0] in needed]
 
 
 def _make_program(
@@ -251,10 +250,9 @@ def _exchange_segment(
     offset_provider_type: common.OffsetProviderType,
 ) -> Segment:
     """The segment computing the exchanged value on the owned points of its dimension."""
-    expr = _nested_lets(_closure(pending.arg, pending.scope), pending.arg)
-    if _is_projection(pending.arg):
-        # the argument is a selection of parameters, not a computed value
-        expr = _copy_expr(pending.arg, pending.type)
+    # a `SetAt` needs a computed value
+    arg = _copy_expr(pending.arg, pending.type) if _is_projection(pending.arg) else pending.arg
+    expr = _close(arg, pending.scope)
     segment = _make_program(
         program,
         expr,

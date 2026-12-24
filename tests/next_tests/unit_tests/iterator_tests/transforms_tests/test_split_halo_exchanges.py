@@ -8,10 +8,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
 import gt4py.next as gtx
+from gt4py import eve
 from gt4py.next import common, utils
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm, ir_makers as im
@@ -146,7 +149,7 @@ def test_structure():
     assert _params(segment) == ["a", *segment.outputs]
     # the final segment writes the original output on its owned points, reading the exchange
     assert not _has_exchange(final.program)
-    assert str(final.program.body[0].domain) == "u⟨ Cellₕ: [0, 3[ ⟩"
+    assert str(final.program.body[0].domain) == "u⟨ Cellₕ: [0, 1[ ⟩"
     assert final.outputs == ("out",)
     assert _params(final) == ["a", "out", *exchange.names]
 
@@ -261,7 +264,7 @@ def test_no_exchange():
     (final,) = items
     assert isinstance(final, sh.Segment)
     assert final.outputs == ("out",)
-    assert str(final.program.body[0].domain) == "u⟨ Cellₕ: [0, 3[ ⟩"
+    assert str(final.program.body[0].domain) == "u⟨ Cellₕ: [0, 1[ ⟩"
 
 
 def test_vertical_dimension_of_exchange_segment():
@@ -415,3 +418,88 @@ def test_ring_numeric():
         np.testing.assert_allclose(got, expected)
         # nothing was computed outside the owned points, and no exchange filled them
     assert all(np.isnan(rank["out"].asnumpy()[owned:]).all() for rank in ranks)
+
+
+def _run_with_identity_exchanges(expr: itir.Expr, domain: itir.Expr | None = None):
+    """Run the split program on one rank, and the program in which no exchange is left."""
+    size = 6
+
+    @dataclasses.dataclass
+    class RemoveExchanges(eve.NodeTranslator):
+        def visit_FunCall(self, node: itir.FunCall) -> itir.Expr:
+            node = self.generic_visit(node)
+            return node.args[0] if cpm.is_call_to(node, "halo_exchange") else node
+
+    def program(expr: itir.Expr) -> itir.Program:
+        result = itir.Program(
+            id="ring",
+            function_definitions=[],
+            params=[im.sym(name, RING_FLOAT) for name in ("a", "x", "out")],
+            declarations=[],
+            body=[
+                itir.SetAt(
+                    expr=expr,
+                    domain=domain
+                    or im.get_field_domain(common.GridType.UNSTRUCTURED, "out", [RingDim]),
+                    target=im.ref("out"),
+                )
+            ],
+        )
+        return type_inference.infer(result, offset_provider_type=RING_OFFSET_PROVIDER_TYPE)
+
+    def values() -> dict[str, gtx.Field]:
+        arrays = {"a": np.arange(1.0, size + 1), "x": np.full(size, -7.0)}
+        arrays["out"] = np.full(size, -99.0)
+        return {name: gtx.as_field([RingDim], array) for name, array in arrays.items()}
+
+    connectivity = _ring_connectivity(size, 0, 0, size)
+    expected = values()
+    _run_program(program(RemoveExchanges().visit(expr)), expected, connectivity)
+
+    result = values()
+    for item in sh.split_at_halo_exchanges(
+        program(expr),
+        offset_provider_type=RING_OFFSET_PROVIDER_TYPE,
+        uids=_Pool(),
+        owned_domains={RingDim: im.literal_from_value(size)},
+    ):
+        if isinstance(item, sh.Segment):
+            for name in item.outputs:
+                result.setdefault(name, gtx.as_field([RingDim], np.full(size, np.nan)))
+            _run_program(item.program, result, connectivity)
+    return result["out"].asnumpy(), expected["out"].asnumpy()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # the name of an input is bound to another value
+        im.let("x", _stencil(5.0, None)("a"))(_read_at(NEXT, im.halo_exchange("x", [(NEXT,)]))),
+        im.let("y", _stencil(1.0, None)("a"))(
+            im.let("x", _stencil(2.0, None)("y"))(
+                im.let("x", _stencil(3.0, None)("x"))(
+                    _read_at(NEXT, im.halo_exchange(_stencil(4.0, None)("x"), [(NEXT,)]))
+                )
+            )
+        ),
+        # both values of a let are evaluated outside of it
+        im.let(("x", _stencil(5.0, None)("a")), ("y", _stencil(6.0, None)("x")))(
+            _read_at(NEXT, im.halo_exchange(_stencil(0.0, None, None)("x", "y"), [(NEXT,)]))
+        ),
+    ],
+    ids=["projection", "shadowed", "parallel"],
+)
+def test_scopes(expr):
+    result, expected = _run_with_identity_exchanges(expr)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_output_domain_is_kept():
+    result, expected = _run_with_identity_exchanges(
+        _read_at(NEXT, im.halo_exchange("a", [(NEXT,)])),
+        domain=im.domain(common.GridType.UNSTRUCTURED, {RingDim: (2, 4)}),
+    )
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(np.nonzero(expected != -99.0)[0], [2, 3])
