@@ -2351,6 +2351,61 @@ def test_gtir_scan(id, use_symbolic_column_size):
     assert np.allclose(b, ref)
 
 
+def test_gtir_scan_parameter_shadows_program_parameter():
+    K = 20
+    domain = im.get_field_domain(gtx_common.GridType.CARTESIAN, "z", [IDim, KDim])
+    field_type = ts.FieldType(dims=[IDim, KDim], dtype=FLOAT_TYPE)
+    testee = gtir.Program(
+        id="scan_parameter_shadows_program_parameter",
+        function_definitions=[],
+        params=[gtir.Sym(id=name, type=field_type) for name in ("x", "y", "z")],
+        declarations=[],
+        body=[
+            gtir.SetAt(
+                expr=im.as_fieldop(
+                    im.scan(
+                        im.lambda_("state", "y", "x")(
+                            im.plus("state", im.minus(im.deref("y"), im.deref("x")))
+                        ),
+                        True,
+                        0.0,
+                        KDim,
+                    )
+                )("x", "y"),
+                domain=domain,
+                target=gtir.SymRef(id="z"),
+            )
+        ],
+    )
+
+    sdfg = build_dace_sdfg(testee, CARTESIAN_OFFSETS)
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.NestedSDFG):
+            for symbol, value in node.symbol_mapping.items():
+                assert symbol not in state.sdfg.symbols or str(value) == symbol
+
+    fields = {
+        "x": np.random.rand(N, K),
+        "y": np.random.rand(N + 1, K + 2)[:N, :K],
+        "z": np.zeros((N, K)),
+    }
+    ref = np.add.accumulate(fields["x"] - fields["y"], axis=1)
+
+    symbols = dict(FSYMBOLS)
+    for name, field in fields.items():
+        symbols |= {
+            f"__{name}_IDim_range_0": 0,
+            f"__{name}_IDim_range_1": N,
+            f"__{name}_KDim_range_0": 0,
+            f"__{name}_KDim_range_1": K,
+            f"__{name}_IDim_stride": field.strides[0] // field.itemsize,
+            f"__{name}_KDim_stride": field.strides[1] // field.itemsize,
+        }
+
+    sdfg(**fields, **symbols)
+    assert np.allclose(fields["z"], ref)
+
+
 def test_gtir_scan_single_level_output():
     K = 20
     VAL0 = 1.2
