@@ -11,6 +11,10 @@ import gt4py.next.type_system.type_specifications as ts
 from gt4py.next import common
 
 
+class OffsetTupleType(ts.TupleType):
+    types: list[ts.DataType | ts.DimensionType | ts.DeferredType | ts.OffsetType]  # type: ignore[assignment]
+
+
 class ProgramType(ts.CallableType):
     definition: ts.FunctionType
 

@@ -509,6 +509,9 @@ class FieldOperatorLowering(eve.PreserveLocationVisitor, eve.NodeTranslator):
 
         return im.let(cond_symref_name, cond_)(result)
 
+    def _visit_halo_exchange(self, node: foast.Call, **kwargs: Any) -> itir.Expr:
+        raise NotImplementedError("'halo_exchange' is only supported in embedded execution.")
+
     def _visit_concat_where(self, node: foast.Call, **kwargs: Any) -> itir.FunCall:
         # TODO(tehrengruber): Use `tree_map_tuple` when the domain inference is able to handle
         #  lambda functions (with the results domain depending on the caller / args)

@@ -6,6 +6,7 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import itertools
 import textwrap
 from typing import Any, Optional, Sequence, TypeAlias, TypeVar, cast
 
@@ -928,7 +929,12 @@ class FieldOperatorTypeDeduction(traits.VisitorWithSymbolTableTrait, NodeTransla
 
     def visit_TupleExpr(self, node: foast.TupleExpr, **kwargs: Any) -> foast.TupleExpr:
         new_elts = self.visit(node.elts, **kwargs)
-        new_type = ts.TupleType(types=[element.type for element in new_elts])
+        tuple_type = (
+            ts_ffront.OffsetTupleType
+            if any(isinstance(element.type, ts.OffsetType) for element in new_elts)
+            else ts.TupleType
+        )
+        new_type = tuple_type(types=[element.type for element in new_elts])
         return foast.TupleExpr(elts=new_elts, type=new_type, location=node.location)
 
     def visit_Call(self, node: foast.Call, **kwargs: Any) -> foast.Call:
@@ -1184,6 +1190,72 @@ class FieldOperatorTypeDeduction(traits.VisitorWithSymbolTableTrait, NodeTransla
             kwargs=node.kwargs,
             type=return_type,
             location=node.location,
+        )
+
+    def _visit_halo_exchange(self, node: foast.Call, **kwargs: Any) -> foast.Call:
+        field_type = node.args[0].type
+        extent_type = node.args[1].type
+        invalid_extent_message = (
+            "Invalid 'extent' argument in call to 'halo_exchange': expected a non-empty "
+            "tuple of non-empty tuples of offsets."
+        )
+        if (
+            not isinstance(extent_type, ts.TupleType)
+            or not extent_type.types
+            or any(
+                not isinstance(chain_type, ts.TupleType) or not chain_type.types
+                for chain_type in extent_type.types
+            )
+        ):
+            raise errors.DSLError(node.args[1].location, invalid_extent_message)
+
+        leaf_types = type_info.primitive_constituents(field_type).to_list()
+        if not leaf_types or any(not isinstance(leaf, ts.FieldType) for leaf in leaf_types):
+            raise errors.DSLError(
+                node.args[0].location,
+                "Invalid 'field' argument in call to 'halo_exchange': expected a field or a "
+                "collection of fields.",
+            )
+        field_types = cast(list[ts.FieldType], leaf_types)
+
+        for chain_index, chain_type in enumerate(extent_type.types):
+            assert isinstance(chain_type, ts.TupleType)
+            if any(not isinstance(offset_type, ts.OffsetType) for offset_type in chain_type.types):
+                raise errors.DSLError(node.args[1].location, invalid_extent_message)
+            chain = cast(list[ts.OffsetType], chain_type.types)
+            for offset in chain:
+                if fbuiltins.is_cartesian_offset(offset):
+                    raise errors.DSLError(
+                        node.args[1].location,
+                        "Invalid 'extent' argument in call to 'halo_exchange': Cartesian offsets "
+                        "are not supported.",
+                    )
+            for previous, current in itertools.pairwise(chain):
+                if current.target[0] != previous.source:
+                    raise errors.DSLError(
+                        node.args[1].location,
+                        f"Invalid 'extent' argument in call to 'halo_exchange': chain {chain_index} "
+                        f"is not composable; expected an offset with origin '{previous.source}', "
+                        f"got '{current.target[0]}'.",
+                    )
+            end_dim = chain[-1].source
+            if any(
+                end_dim not in [dim for dim in field.dims if dim.kind == DimensionKind.HORIZONTAL]
+                for field in field_types
+            ):
+                raise errors.DSLError(
+                    node.args[1].location,
+                    f"Invalid 'extent' argument in call to 'halo_exchange': chain {chain_index} "
+                    f"ends in dimension '{end_dim}', which is not a horizontal dimension of "
+                    "every input field.",
+                )
+
+        return foast.Call(
+            func=node.func,
+            args=node.args,
+            kwargs=node.kwargs,
+            location=node.location,
+            type=field_type,
         )
 
     def _visit_as_offset(self, node: foast.Call, **kwargs: Any) -> foast.Call:

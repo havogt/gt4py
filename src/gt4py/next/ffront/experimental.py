@@ -49,4 +49,23 @@ def concat_where(
     raise NotImplementedError()
 
 
-EXPERIMENTAL_FUN_BUILTIN_NAMES = ["as_offset", "concat_where"]
+@BuiltInFunction
+def halo_exchange(
+    field: common.Field | Tuple | named_collections.CustomNamedCollection,
+    extent: Tuple,
+    /,
+) -> common.Field | Tuple | named_collections.CustomNamedCollection:
+    """Exchange the requested halo extent of a field or a collection of fields."""
+    from gt4py.next.embedded import context
+
+    fields: list[common.Field] = []
+    named_collections.tree_map_named_collection(fields.append)(field)
+    exchanged = context.get_halo_exchange()(
+        tuple(fields),
+        tuple(tuple(offset.value for offset in chain) for chain in extent),
+    )
+    exchanged_iter = iter(exchanged)
+    return named_collections.tree_map_named_collection(lambda _: next(exchanged_iter))(field)
+
+
+EXPERIMENTAL_FUN_BUILTIN_NAMES = ["as_offset", "concat_where", "halo_exchange"]
