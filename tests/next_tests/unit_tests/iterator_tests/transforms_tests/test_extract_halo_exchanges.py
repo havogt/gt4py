@@ -290,3 +290,16 @@ def test_unknown_domain_raises() -> None:
             offset_provider_type=OFFSET_PROVIDER_TYPE,
             uids=utils.IDGeneratorPool(),
         )
+
+
+def test_exchanged_tuple_bound_next_to_a_computed_value() -> None:
+    exchanged = im.halo_exchange(im.make_tuple("a", "b"), [("C2E",)])
+    testee = im.let("t", im.make_tuple(exchanged, im.as_fieldop("deref")("a")))(
+        im.as_fieldop(im.lambda_("p", "q")(im.plus(im.deref("p"), im.deref("q"))))(
+            im.halo_exchange(im.tuple_get(0, im.tuple_get(0, "t")), [("C2E",)]),
+            im.tuple_get(1, "t"),
+        )
+    )
+    result = _extract(_program(testee, {"a": CELL_FIELD, "b": CELL_FIELD}))
+
+    assert len(_exchanges(result)) == 2

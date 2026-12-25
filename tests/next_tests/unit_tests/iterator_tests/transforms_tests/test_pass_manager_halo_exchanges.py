@@ -450,3 +450,32 @@ def test_value_read_on_more_levels_by_an_exchange_is_written_on_its_domain(
     assert sum(
         _assert_stencils_write_exactly_their_targets(stmt, declarations) for stmt in result.body
     )
+
+
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+def test_list_needed_by_an_exchange_is_not_stored(extract_temporaries: bool) -> None:
+    neighbors = im.as_fieldop_neighbors("C2E", "a")
+    reduced = im.as_fieldop(im.lambda_("x")(im.call(im.call("reduce")("plus", 0.0))(im.deref("x"))))
+    testee = _program(
+        im.let("n", neighbors)(
+            _stencil(1.0, None, None)(
+                _stencil(2.0, "C2E")(_stencil(3.0, "E2C")(reduced("n"))), reduced("n")
+            )
+        )
+    )
+    result = _run_driver("common", testee, _halo(), extract_temporaries)
+    assert _exchanges(result)
+    assert all(isinstance(tmp.dtype, ts.ScalarType) for tmp in result.declarations)
+
+
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+def test_exchanged_tuple_is_needed_by_another_exchange(extract_temporaries: bool) -> None:
+    pair = im.as_fieldop(im.lambda_("x")(im.make_tuple(im.deref("x"), im.deref("x"))))
+    edge_values = pair(_stencil(1.0, "E2C")("b"))
+    elements = [im.tuple_get(i, "t") for i in range(2)]
+    cells = _stencil(2.0, "C2E", "C2E")(*elements)
+    testee = _program(
+        im.let("t", edge_values)(_stencil(3.0, "C2E", None)(_stencil(4.0, "E2C")(cells), cells))
+    )
+    result = _run_driver("common", testee, _halo(), extract_temporaries)
+    assert len(_exchanges(result)) >= 2

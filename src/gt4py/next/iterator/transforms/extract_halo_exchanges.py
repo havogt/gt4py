@@ -40,8 +40,11 @@ def _is_trivial(expr: itir.Expr) -> bool:
     return isinstance(expr, (itir.SymRef, itir.Literal))
 
 
-def _has_field(type_: ts.TypeSpec) -> bool:
-    return any(isinstance(el, ts.FieldType) for el in type_info.primitive_constituents(type_))
+def _is_storable(type_: ts.TypeSpec) -> bool:
+    return all(
+        isinstance(el, ts.FieldType) and isinstance(el.dtype, ts.ScalarType)
+        for el in type_info.primitive_constituents(type_)
+    )
 
 
 def _read_domains(expr: itir.Expr) -> list[domain_utils.SymbolicDomain]:
@@ -96,19 +99,20 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
         target: itir.Expr = type_info.tree_map_type(
             declare, result_collection_constructor=lambda _, elements: im.make_tuple(*elements)
         )(type_)
+        target.type = type_
         self.statements.append(itir.SetAt(expr=expr, domain=domain.as_expr(), target=target))
         return target
 
     def _store_value(self, value: itir.Expr, scope: dict[str, _Binding]) -> itir.Expr:
-        assert isinstance(value.type, ts.TypeSpec)
-        if _is_trivial(value) or not _has_field(value.type):
+        if _is_trivial(value):
             return value
+        assert isinstance(value.type, ts.TypeSpec)
         if cpm.is_call_to(value, "make_tuple"):
             result = im.make_tuple(*(self._store_value(arg, scope) for arg in value.args))
             result.type = value.type
             result.annex.domain = value.annex.domain
             return result
-        if not _read_domains(value):
+        if not _is_storable(value.type) or not _read_domains(value):
             return value
         return self._store(self._close(value, scope), value.type, _value_domain(value))
 
