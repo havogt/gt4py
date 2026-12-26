@@ -512,7 +512,7 @@ def reconfigure_dataflow_after_rerouting(
         # There is nothing here to do.
         pass
 
-    elif isinstance(other_node, dace_nodes.Tasklet):
+    elif isinstance(other_node, (dace_nodes.Tasklet, gtx_lib.HaloExchange)):
         # A very obscure case, but I think it might happen, but as in the AccessNode
         #  case there is nothing to do here.
         pass

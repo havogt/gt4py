@@ -38,6 +38,21 @@ def halo_exchanges(node: itir.Node) -> list[itir.FunCall]:
     ]
 
 
+def mark_halo_exchanges(program: itir.Program) -> None:
+    """Set `annex.has_halo_exchange` on all nodes of `program` that contain a halo exchange."""
+
+    def visit(node: eve.trees.TreeLike) -> bool:
+        # A list, not a generator, to visit all children.
+        found = any([visit(child) for child in eve.trees.iter_children_values(node)])
+        found = found or cpm.is_call_to(node, "halo_exchange")
+        if found and isinstance(node, itir.Node):
+            node.annex.has_halo_exchange = True
+        return found
+
+    if halo_exchanges(program):
+        visit(program)
+
+
 def halo_exchanges_without_levels(node: itir.Node) -> list[itir.FunCall]:
     """Return the halo exchanges in a domain-inferred `node` whose result is read on no level."""
 
@@ -109,6 +124,8 @@ def only_halo_exchanges(expr: itir.Expr) -> itir.Expr | None:
         let v = g(a) in f(v, halo_exchange(v, e, 0), h(halo_exchange(b, e, 1)))
             →  let v = g(a) in {halo_exchange(v, e, 0), halo_exchange(b, e, 1)}
 
+    The order of evaluation of the exchanges does not change, as it must be the same on all ranks.
+
     An exchange in a branch of an `if_` stays conditional. The other branch is a constant that does
     not read anything, as both must have the same type::
 
@@ -124,15 +141,14 @@ def only_halo_exchanges(expr: itir.Expr) -> itir.Expr | None:
         assert isinstance(expr.fun, itir.Lambda)
         body = only_halo_exchanges(expr.fun.expr)
         refs = symbol_ref_utils.collect_symbol_refs(body) if body is not None else []
-        read, parts = [], []
+        args: list[tuple[str, itir.Expr]] = []
         for param, arg in zip(expr.fun.params, expr.args, strict=True):
-            if str(param.id) in refs:
-                read.append((str(param.id), arg))
-            else:
-                parts.append(only_halo_exchanges(arg))
-        if body is not None and read:
-            body = _with_domain(im.let(*read)(body), body.annex.domain)
-        parts.append(body)
+            kept = arg if str(param.id) in refs else only_halo_exchanges(arg)
+            if kept is not None:
+                args.append((str(param.id), kept))
+        if body is not None:
+            return _with_domain(im.let(*args)(body), body.annex.domain) if args else body
+        parts = [arg for _, arg in args]
     elif cpm.is_call_to(expr, "if_"):
         cond, *branches = expr.args
         parts = []

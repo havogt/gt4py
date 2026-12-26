@@ -14,6 +14,7 @@ from dace import transformation as dace_transformation
 from dace.sdfg import nodes as dace_nodes, utils as dace_sdutils
 from ordered_set import OrderedSet
 
+from gt4py.next.program_processors.runners.dace import library_nodes as gtx_library_nodes
 from gt4py.next.program_processors.runners.dace.transformations import (
     utils as gtx_transformation_utils,
 )
@@ -44,6 +45,8 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
         reads and writes to the same data in the second state the transformation
         does not apply.
     - No read writes conflicts are created.
+
+    The order of the halo exchanges in the two states is preserved by an empty Memlet.
 
     If the conditions above are met, then the transformation will copy the nodes from
     the second state into the first state and if needed create connections as needed.
@@ -455,6 +458,20 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
         first_scope_dict = first_state.scope_dict()
         second_scope_dict = second_state.scope_dict()
 
+        # Must be computed before the nodes are moved.
+        first_exchanges, second_exchanges = (
+            [
+                node
+                for node in dace_sdutils.dfs_topological_sort(state)
+                if isinstance(node, gtx_library_nodes.HaloExchange)
+                or (
+                    isinstance(node, dace_nodes.NestedSDFG)
+                    and gtx_library_nodes.HALO_EXCHANGE_FUNCTION in node.symbol_mapping
+                )
+            ]
+            for state in (first_state, second_state)
+        )
+
         # We have to preserve the order this means that every node from the second
         #  state, must merge with the corresponding node from the first state.
         #  These are all nodes that have a non zero input degree. For convenience,
@@ -501,6 +518,8 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
             first_state.add_node(node)
         for src, src_conn, dst, dst_conn, data in second_state.edges():
             first_state.add_edge(src, src_conn, dst, dst_conn, data)
+        if first_exchanges and second_exchanges:
+            first_state.add_nedge(first_exchanges[-1], second_exchanges[0], dace.Memlet())
 
         # The first state generated data that the second state consumed, since they
         #  are now in one single state, we have to ensure an order. For this we simply

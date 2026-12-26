@@ -66,3 +66,15 @@ def test_nested_concat_where(testee, expected):
     actual = inline_lambdas.InlineLambdas.apply(actual, opcount_preserving=True)
 
     assert actual == expected
+
+
+def test_keep_evaluation_order():
+    domain = im.domain(common.GridType.CARTESIAN, {IDim: (0, 1)})
+    testee = im.concat_where(domain, im.ref("a"), im.ref("b"))
+    actual = concat_where.canonicalize_domain_argument(testee, keep_evaluation_order=True)
+
+    assert [str(arg) for arg in actual.args] == ["a", "b"]
+    default = concat_where.canonicalize_domain_argument(testee)
+    assert inline_lambdas.InlineLambdas.apply(
+        actual, opcount_preserving=True
+    ) == inline_lambdas.InlineLambdas.apply(default, opcount_preserving=True)

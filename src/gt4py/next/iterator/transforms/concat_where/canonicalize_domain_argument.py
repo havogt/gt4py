@@ -6,6 +6,7 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import dataclasses
 from typing import Optional
 
 from gt4py.eve import PreserveLocationVisitor
@@ -30,6 +31,7 @@ def _range_complement(
     )
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class _CanonicalizeDomainArgument(
     PreserveLocationVisitor, fixed_point_transformation.FixedPointTransformation
 ):
@@ -65,11 +67,16 @@ class _CanonicalizeDomainArgument(
     `concat_where([-inf, 1] | [2, inf], fb, tb)`. Both transformations are applied until a fixed
     point is reached, ensuring first, a simple domain and second domain bounded on one side, in
     other words the desired canonical form.
+
+    The second transformation exchanges the branches. With `keep_evaluation_order` they are still
+    evaluated in the order `tb`, `fb`.
     """
 
+    keep_evaluation_order: bool = False
+
     @classmethod
-    def apply(cls, node: itir.Node):
-        return cls().visit(node)
+    def apply(cls, node: itir.Node, *, keep_evaluation_order: bool = False):
+        return cls(keep_evaluation_order=keep_evaluation_order).visit(node)
 
     def transform(self, node: itir.Node) -> Optional[itir.Node]:  # type: ignore[override] # ignore kwargs for simplicity
         if cpm.is_call_to(node, "concat_where"):
@@ -114,9 +121,14 @@ class _CanonicalizeDomainArgument(
                             im.domain(domain.grid_type, {dim: (cr.start, cr.stop)})
                             for cr in complement
                         ]
-                        return self.fp_transform(
+                        result = self.fp_transform(
                             im.concat_where(im.call("or_")(*new_domains), field_b, field_a)
                         )
+                        if self.keep_evaluation_order:
+                            assert cpm.is_let(result)
+                            bindings = zip(result.fun.params, result.args, strict=True)
+                            result = im.let(*reversed(list(bindings)))(result.fun.expr)
+                        return result
                 else:
                     # TODO(tehrengruber): Implement. Note that this case can not be triggered by
                     #  the frontend yet since domains can only be created by expressions like

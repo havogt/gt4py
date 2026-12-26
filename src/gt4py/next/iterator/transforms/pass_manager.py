@@ -333,7 +333,7 @@ def apply_fieldview_transforms(
         placed_exchanges = unread_halo_exchanges.halo_exchanges(ir)
 
     ir = infer_domain_ops.InferDomainOps.apply(ir)
-    ir = concat_where.canonicalize_domain_argument(ir)
+    ir = concat_where.canonicalize_domain_argument(ir, keep_evaluation_order=halo is not None)
     ir = ConstantFolding.apply(ir)  # type: ignore[assignment]  # always an itir.Program
 
     ir = infer_domain.infer_program(

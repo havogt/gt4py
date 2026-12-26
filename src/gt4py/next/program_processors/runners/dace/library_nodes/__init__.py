@@ -10,15 +10,28 @@ from typing import Final
 
 from dace import nodes as dace_nodes
 
+from gt4py.next.program_processors.runners.dace.library_nodes.halo_exchange import (
+    HALO_EXCHANGE_FUNCTION,
+    HaloExchange,
+    add_halo_exchange_function,
+    find_halo_exchanges,
+)
 from gt4py.next.program_processors.runners.dace.library_nodes.reduce_with_skip_values import (
     ReduceWithSkipValues,
 )
 
 
 GTIR_LIBRARY_NODES: Final[tuple[dace_nodes.LibraryNode, ...]] = (ReduceWithSkipValues,)
-"""List of available GTIR library nodes."""
+"""Library nodes that are expanded during auto-optimization.
+
+`HaloExchange` is only expanded by the code generator, when the strides are known.
+"""
 
 
 __all__ = [
+    "HALO_EXCHANGE_FUNCTION",
+    "HaloExchange",
     "ReduceWithSkipValues",
+    "add_halo_exchange_function",
+    "find_halo_exchanges",
 ]

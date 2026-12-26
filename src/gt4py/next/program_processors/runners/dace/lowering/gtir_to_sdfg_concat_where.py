@@ -267,34 +267,24 @@ def translate_concat_where(
     output, output_desc = sdfg_builder.add_temp_array(ctx.sdfg, output_shape, dtype)
     output_node = ctx.state.add_access(output)
 
-    # Translate the input expression on the lower domain.
-    _translate_concat_where_branch(
-        ctx=ctx,
-        sdfg_builder=sdfg_builder,
-        source_expr=lower_expr,
-        is_lower=True,
-        concat_dim=concat_dim,
-        concat_dim_bound_expr=bound_expr,
-        output_domain=node.annex.domain,
-        output_type=node.type,
-        output_desc=output_desc,
-        output_node=output_node,
-        output_origin=output_origin,
-    )
-
-    # Translate the input expression on the upper domain.
-    _translate_concat_where_branch(
-        ctx=ctx,
-        sdfg_builder=sdfg_builder,
-        source_expr=upper_expr,
-        is_lower=False,
-        concat_dim=concat_dim,
-        concat_dim_bound_expr=bound_expr,
-        output_domain=node.annex.domain,
-        output_type=node.type,
-        output_desc=output_desc,
-        output_node=output_node,
-        output_origin=output_origin,
-    )
+    # Translate the input expressions on the lower and on the upper domain.
+    branches = [(lower_expr, True), (upper_expr, False)]
+    if "has_halo_exchange" in node.annex:
+        # The order of the exchanges must not depend on which branch is the lower one.
+        branches.sort(key=lambda branch: branch[0] is not node.args[1])
+    for source_expr, is_lower in branches:
+        _translate_concat_where_branch(
+            ctx=ctx,
+            sdfg_builder=sdfg_builder,
+            source_expr=source_expr,
+            is_lower=is_lower,
+            concat_dim=concat_dim,
+            concat_dim_bound_expr=bound_expr,
+            output_domain=node.annex.domain,
+            output_type=node.type,
+            output_desc=output_desc,
+            output_node=output_node,
+            output_origin=output_origin,
+        )
 
     return gtir_to_sdfg_types.FieldopData(output_node, node.type, origin=tuple(output_origin))

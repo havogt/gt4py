@@ -22,7 +22,10 @@ from gt4py.next.iterator.ir_utils import (
     ir_makers as im,
 )
 from gt4py.next.iterator.transforms import infer_domain
-from gt4py.next.program_processors.runners.dace import sdfg_args as gtx_dace_args
+from gt4py.next.program_processors.runners.dace import (
+    library_nodes as gtx_library_nodes,
+    sdfg_args as gtx_dace_args,
+)
 from gt4py.next.program_processors.runners.dace.lowering import (
     gtir_domain,
     gtir_python_codegen,
@@ -315,6 +318,96 @@ def translate_if(
     return node_output
 
 
+def translate_halo_exchange(
+    node: gtir.Node,
+    ctx: gtir_to_sdfg.SubgraphContext,
+    sdfg_builder: gtir_to_sdfg.SDFGBuilder,
+) -> gtir_to_sdfg_types.FieldopResult:
+    """
+    Lowers the `halo_exchange` builtin function to a single `HaloExchange` library node.
+
+    The argument is read on its domain, which contains the points owned by this rank. The result is
+    stored on the domain of the call, which contains all points stored on this rank. Fields of a
+    tuple that are never read are not exchanged.
+    """
+    assert cpm.is_call_to(node, "halo_exchange")
+    arg, extent, id_ = node.args
+    assert isinstance(extent, gtir.FunCall) and isinstance(id_, gtir.Literal)
+
+    fields: list[
+        tuple[
+            gtir_to_sdfg_types.FieldopData,
+            gtir_domain.FieldopDomain,
+            gtir_to_sdfg_types.FieldopData,
+        ]
+    ] = []
+
+    def add_field(
+        source: gtir_to_sdfg_types.FieldopData | None,
+        owned_domain: infer_domain.NonTupleDomainAccess,
+        local_domain: infer_domain.NonTupleDomainAccess,
+    ) -> gtir_to_sdfg_types.FieldopData | None:
+        if local_domain == infer_domain.DomainAccessDescriptor.NEVER:
+            if source is not None and ctx.state.degree(source.dc_node) == 0:
+                ctx.state.remove_node(source.dc_node)
+            return None
+        if not (
+            isinstance(owned_domain, domain_utils.SymbolicDomain)
+            and isinstance(local_domain, domain_utils.SymbolicDomain)
+        ):
+            raise NotImplementedError(
+                f"The levels to exchange in '{node}' are not known, for example because the result"
+                " is read with a vertical offset that is only known at run time."
+            )
+        assert source is not None
+        _, origin, shape = gtir_domain.get_field_layout(gtir_domain.get_field_domain(local_domain))
+        out, _ = sdfg_builder.add_temp_array(ctx.sdfg, shape, source.dc_node.desc(ctx.sdfg).dtype)
+        result = gtir_to_sdfg_types.FieldopData(
+            ctx.state.add_access(out), source.gt_type, tuple(origin)
+        )
+        fields.append((source, gtir_domain.get_field_domain(owned_domain), result))
+        return result
+
+    result = gtx_utils.tree_map(add_field)(
+        sdfg_builder.visit(arg, ctx=ctx), arg.annex.domain, node.annex.domain
+    )
+
+    exchange = gtx_library_nodes.HaloExchange(
+        name=sdfg_builder.unique_lib_node_name("halo_exchange"),
+        exchange_id=int(id_.value),
+        extent=[[offset.value for offset in chain.args] for chain in extent.args],  # type: ignore[attr-defined]  # guaranteed by type inference
+        dims=[[range_.dim.value for range_ in owned_domain] for _, owned_domain, _ in fields],
+        owned_offsets=[
+            [range_.start - start for range_, start in zip(owned_domain, out.origin, strict=True)]
+            for _, owned_domain, out in fields
+        ],
+        debuginfo=gtir_to_sdfg_utils.debug_info(node, default=ctx.sdfg.debuginfo),
+    )
+    ctx.state.add_node(exchange)
+    gtx_library_nodes.add_halo_exchange_function(ctx.sdfg)
+
+    for i, (source, owned_domain, out) in enumerate(fields):
+        subset = dace_subsets.Range(
+            (range_.start - start, range_.stop - start - 1, 1)
+            for range_, start in zip(owned_domain, source.origin, strict=True)
+        )
+        ctx.state.add_edge(
+            source.dc_node,
+            None,
+            exchange,
+            exchange.input_conn(i),
+            dace.Memlet(data=source.dc_node.data, subset=subset),
+        )
+        ctx.state.add_edge(
+            exchange,
+            exchange.output_conn(i),
+            out.dc_node,
+            None,
+            ctx.sdfg.make_array_memlet(out.dc_node.data),
+        )
+    return result
+
+
 def translate_index(
     node: gtir.Node,
     ctx: gtir_to_sdfg.SubgraphContext,
@@ -601,6 +694,7 @@ if TYPE_CHECKING:
     __primitive_translators: list[PrimitiveTranslator] = [
         translate_as_fieldop,
         translate_concat_where,
+        translate_halo_exchange,
         translate_if,
         translate_index,
         translate_literal,

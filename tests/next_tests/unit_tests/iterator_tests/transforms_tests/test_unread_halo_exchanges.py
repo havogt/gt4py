@@ -129,6 +129,11 @@ ZEROS = _constant(im.literal_from_value(0.0))
             id="needed_by_another_exchange",
         ),
         pytest.param(
+            im.let(("v", _add(_exchange(a, 0))), ("w", _add(b)))(_add("v", _exchange("w", 1))),
+            im.let(("v", _exchange(a, 0)), ("w", _add(b)))(_exchange("w", 1)),
+            id="order_in_let_with_several_values",
+        ),
+        pytest.param(
             _add(im.if_(FLAG, _add(_exchange(_add(a), 0)), b)),
             im.if_(FLAG, _exchange(_add(a), 0), ZEROS),
             id="if_true_branch",
@@ -204,6 +209,22 @@ def test_exchange_in_empty_branch_is_kept(empty_branch: bool) -> None:
     assert _strip(actual) == im.let("__halo_exchange_3", exchange)(_add(b))
     assert actual.annex.domain == READ
     assert actual.args[0].annex.domain == LOCAL
+
+
+@pytest.mark.parametrize("empty_branch", [True, False])
+def test_order_of_exchanges_in_both_branches_is_kept(empty_branch: bool) -> None:
+    exchanges = [_exchange(_add(a), 0), _exchange(_add(b), 1)]
+    start = 4 if empty_branch else 0
+    actual = _prune(_infer(_concat_where(start, *(_add(e) for e in exchanges))))
+
+    if empty_branch:
+        expected = im.let("__halo_exchange_0", exchanges[0])(_add(exchanges[1]))
+    else:
+        expected = im.let("__halo_exchange_1_selected", _add(exchanges[0]))(
+            im.let("__halo_exchange_1", exchanges[1])("__halo_exchange_1_selected")
+        )
+    assert _strip(actual) == expected
+    assert actual.annex.domain == READ
 
 
 def test_kept_exchange_does_not_capture_symbols() -> None:

@@ -69,14 +69,28 @@ def _concat_where_with_explicit_broadcast(
     return new_node
 
 
-def _bind_halo_exchanges(pruned: itir.Expr, selected: itir.Expr) -> itir.Expr:
-    """Return `selected`, with `pruned` bound to a symbol that is not read if it has exchanges."""
+def _bind_halo_exchanges(pruned: itir.Expr, selected: itir.Expr, pruned_first: bool) -> itir.Expr:
+    """
+    Return `selected`, with `pruned` bound to a symbol that is not read if it has exchanges.
+
+    The exchanges are kept in the order in which they are evaluated in the `concat_where`, as the
+    other ranks may not prune it.
+    """
+
+    def bind(name: str, value: itir.Expr, expr: itir.Expr) -> itir.Expr:
+        result = im.let(name, value)(expr)
+        result.annex.domain = selected.annex.domain
+        return result
+
     exchanges = unread_halo_exchanges.halo_exchanges(pruned)
     if not exchanges:
         return selected
-    result = im.let(f"__halo_exchange_{exchanges[0].args[2]}", pruned)(selected)
-    result.annex.domain = selected.annex.domain
-    return result
+    name = f"__halo_exchange_{exchanges[0].args[2]}"
+    if pruned_first or not unread_halo_exchanges.halo_exchanges(selected):
+        return bind(name, pruned, selected)
+    selected_ref = im.ref(f"{name}_selected", selected.type)
+    selected_ref.annex.domain = selected.annex.domain
+    return bind(str(selected_ref.id), selected, bind(name, pruned, selected_ref))
 
 
 @dataclasses.dataclass
@@ -177,9 +191,9 @@ class _PruneEmptyConcatWhere(PreserveLocationVisitor, visitors.ImmutableLeafShar
                 return node
 
             if tb.annex.domain.empty():
-                return _bind_halo_exchanges(tb, fb)
+                return _bind_halo_exchanges(tb, fb, pruned_first=True)
             if fb.annex.domain.empty():
-                return _bind_halo_exchanges(fb, tb)
+                return _bind_halo_exchanges(fb, tb, pruned_first=False)
 
         return node
 

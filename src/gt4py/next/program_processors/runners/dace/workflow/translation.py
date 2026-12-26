@@ -18,10 +18,16 @@ from gt4py._core import definitions as core_defs
 from gt4py.next import common, custom_layout_allocators as next_allocators
 from gt4py.next.instrumentation import metrics
 from gt4py.next.iterator import ir as itir, transforms as itir_transforms
-from gt4py.next.iterator.transforms import scan_fusion as gtx_scan_fusion
+from gt4py.next.iterator.ir_utils import common_pattern_matcher as cpm
+from gt4py.next.iterator.transforms import (
+    place_halo_exchanges,
+    scan_fusion as gtx_scan_fusion,
+    unread_halo_exchanges,
+)
 from gt4py.next.otf import artifacts, stages, workflow
 from gt4py.next.otf.binding import interface
 from gt4py.next.program_processors.runners.dace import (
+    library_nodes as gtx_library_nodes,
     lowering as gtx_dace_lowering,
     sdfg_args as gtx_dace_args,
     transformations as gtx_transformations,
@@ -408,6 +414,7 @@ def _preprocess_program(
     fuse_scan_inputs: bool,
     scan_fusion_scope: Literal["immediate", "field_operator"],
     use_max_domain_range_on_unstructured_shift: bool | None,
+    halo: place_halo_exchanges.HaloDescription | None = None,
 ) -> itir.Program:
     """
     Prepare scan producers and normalize field expressions before lowering.
@@ -417,7 +424,12 @@ def _preprocess_program(
     before lowering to SDFG. The `scan_fusion_scope="immediate"` argument considers
     one producer layer; `"field_operator"` first combines local arithmetic within
     function boundaries.
+
+    If `halo` is given, halo exchanges are added to the program.
     """
+    if fuse_scan_inputs and halo is not None:
+        raise NotImplementedError("'fuse_scan_inputs' does not support halo exchanges.")
+
     if fuse_scan_inputs and scan_fusion_scope == "field_operator":
         ir = gtx_scan_fusion.normalize_scan_producers(
             ir, offset_provider_type=common.offset_provider_to_type(offset_provider)
@@ -427,6 +439,7 @@ def _preprocess_program(
         ir,
         offset_provider=offset_provider,
         use_max_domain_range_on_unstructured_shift=use_max_domain_range_on_unstructured_shift,
+        halo=halo,
     )
 
     if fuse_scan_inputs:
@@ -438,9 +451,42 @@ def _preprocess_program(
                 fused,
                 offset_provider=offset_provider,
                 use_max_domain_range_on_unstructured_shift=use_max_domain_range_on_unstructured_shift,
+                halo=halo,
             )
 
     return ir
+
+
+def _check_halo_exchanges(ir: itir.Program, sdfg: dace.SDFG) -> None:
+    """Raise if `sdfg` does not execute each halo exchange of `ir` once, in the order of the ids.
+
+    The order has to be the same on all ranks, otherwise exchanges that wait for the other ranks
+    could wait for each other. For the same reason, an exchange must be conditional only if it is in
+    a branch of an `if_` in `ir`.
+    """
+
+    def ids(node: itir.Node) -> set[int]:
+        return {
+            int(exchange.args[2].value)  # type: ignore[attr-defined]  # the id is a literal
+            for exchange in unread_halo_exchanges.halo_exchanges(node)
+        }
+
+    if not (all_ids := ids(ir)):
+        return
+    conditional_ids = {
+        id_
+        for call in ir.pre_walk_values().if_isinstance(itir.FunCall)
+        if cpm.is_call_to(call, "if_")
+        for branch in call.args[1:]
+        for id_ in ids(branch)
+    }
+    expected = {id_: id_ in conditional_ids for id_ in all_ids}
+    found = gtx_library_nodes.find_halo_exchanges(sdfg)
+    if found != expected:
+        raise RuntimeError(
+            "Halo exchanges were lost or their condition changed in the SDFG: expected"
+            f" {expected}, found {found} (id: is conditional)."
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -504,6 +550,7 @@ class DaCeTranslator(
         self,
         ir: itir.Program,
         offset_provider: common.OffsetProvider,
+        halo: place_halo_exchanges.HaloDescription | None = None,
     ) -> dace.SDFG:
         offset_provider_type = common.offset_provider_to_type(offset_provider)
         on_gpu = self.device_type != core_defs.DeviceType.CPU
@@ -522,9 +569,11 @@ class DaCeTranslator(
             fuse_scan_inputs=(self.auto_optimize and fuse_scan_inputs),
             scan_fusion_scope=scan_fusion_scope,
             use_max_domain_range_on_unstructured_shift=self.use_max_domain_range_on_unstructured_shift,
+            halo=halo,
         )
 
         sdfg = gtx_dace_lowering.lower_program_to_sdfg(ir, offset_provider_type)
+        _check_halo_exchanges(ir, sdfg)
 
         constant_symbols = find_constant_symbols(
             ir,
@@ -561,6 +610,8 @@ class DaCeTranslator(
             gtx_transformations.gt_substitute_compiletime_symbols(
                 sdfg, constant_symbols, validate=True
             )
+
+        _check_halo_exchanges(ir, sdfg)
 
         if self.async_sdfg_call:
             make_sdfg_call_async(sdfg, on_gpu)

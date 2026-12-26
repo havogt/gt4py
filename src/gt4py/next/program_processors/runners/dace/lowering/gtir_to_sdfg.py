@@ -31,9 +31,16 @@ from gt4py.next.iterator.ir_utils import (
     domain_utils,
     ir_makers as im,
 )
-from gt4py.next.iterator.transforms import prune_casts as ir_prune_casts, symbol_ref_utils
+from gt4py.next.iterator.transforms import (
+    prune_casts as ir_prune_casts,
+    symbol_ref_utils,
+    unread_halo_exchanges,
+)
 from gt4py.next.iterator.type_system import inference as gtir_type_inference
-from gt4py.next.program_processors.runners.dace import sdfg_args as gtx_dace_args
+from gt4py.next.program_processors.runners.dace import (
+    library_nodes as gtx_library_nodes,
+    sdfg_args as gtx_dace_args,
+)
 from gt4py.next.program_processors.runners.dace.lowering import (
     gtir_domain,
     gtir_to_sdfg_concat_where,
@@ -47,6 +54,7 @@ from gt4py.next.type_system import type_specifications as ts, type_translation a
 
 _BUILTIN_TRANSLATORS: Final[dict[str, gtir_to_sdfg_primitives.PrimitiveTranslator]] = {
     "concat_where": gtir_to_sdfg_concat_where.translate_concat_where,
+    "halo_exchange": gtir_to_sdfg_primitives.translate_halo_exchange,
     "if_": gtir_to_sdfg_primitives.translate_if,
     "index": gtir_to_sdfg_primitives.translate_index,
     "make_tuple": gtir_to_sdfg_primitives.translate_make_tuple,
@@ -778,6 +786,8 @@ class GTIRToSDFG(eve.NodeVisitor, SDFGBuilder):
                 nsdfg_symbols_mapping[dc_symbol] = symbolic_args[dc_symbol].value
             else:
                 nsdfg_symbols_mapping[dc_symbol] = dc_symbol
+        if gtx_library_nodes.HALO_EXCHANGE_FUNCTION in inner_ctx.sdfg.symbols:
+            gtx_library_nodes.add_halo_exchange_function(outer_ctx.sdfg)
         for gt_symbol, arg in data_args.items():
             if arg is not None:
                 nsdfg_symbols_mapping |= arg.get_symbol_mapping(gt_symbol, outer_ctx.sdfg)
@@ -1066,6 +1076,8 @@ class GTIRToSDFG(eve.NodeVisitor, SDFGBuilder):
             sdfg, node.params, symbolic_params=None, use_transient_storage=False
         )
 
+        unread_halo_exchanges.mark_halo_exchanges(node)
+
         # visit one statement at a time and expand the SDFG from the current head state
         scope_symbols = {str(p.id): p.type for p in node.params if isinstance(p.type, ts.DataType)}
         for i, stmt in enumerate(node.body):
@@ -1222,6 +1234,37 @@ class GTIRToSDFG(eve.NodeVisitor, SDFGBuilder):
         node: gtir.FunCall,
         ctx: SubgraphContext,
     ) -> gtir_to_sdfg_types.FieldopResult:
+        if (
+            cpm.is_let(node) or cpm.is_call_to(node, "halo_exchange")
+        ) and "has_halo_exchange" in node.annex:
+            return self._visit_in_previous_state(node, ctx)
+        return self._visit_fun_call(node, ctx)
+
+    def _visit_in_previous_state(
+        self,
+        node: gtir.FunCall,
+        ctx: SubgraphContext,
+    ) -> gtir_to_sdfg_types.FieldopResult:
+        """Translates `node` in a new state before the current one.
+
+        The halo exchanges of a program are executed in the order in which they are translated,
+        because each of them is in another state.
+        """
+        state = ctx.sdfg.add_state_before(ctx.state, f"{ctx.state.label}_halo_exchange")
+        result = self._visit_fun_call(node, dataclasses.replace(ctx, state=state))
+        return gtx_utils.tree_map(
+            lambda field: (
+                None
+                if field is None
+                else dataclasses.replace(field, dc_node=ctx.state.add_access(field.dc_node.data))
+            )
+        )(result)
+
+    def _visit_fun_call(
+        self,
+        node: gtir.FunCall,
+        ctx: SubgraphContext,
+    ) -> gtir_to_sdfg_types.FieldopResult:
         # Pattern-matched builtins (structural, not name-based)
         if cpm.is_let(node):
             return self._visit_let(node, ctx)
@@ -1310,12 +1353,13 @@ class GTIRToSDFG(eve.NodeVisitor, SDFGBuilder):
         # by the let-lambda expression and thus can be accessed directly inside the
         # inner scope. The domain in the annex of this symbol is not `NEVER`, and
         # an access node is created, so we find an isolated access node here.
+        # The same holds for the result of an `if_` or of a halo exchange that is not
+        # read, because it is written in another state.
         if unused_access_nodes := [
             arg_node.dc_node
             for arg_node in lambda_arg_nodes.values()
-            if not (arg_node is None or arg_node.dc_node.desc(ctx.sdfg).transient)
+            if arg_node is not None and ctx.state.degree(arg_node.dc_node) == 0
         ]:
-            assert all(ctx.state.degree(access_node) == 0 for access_node in unused_access_nodes)
             ctx.state.remove_nodes_from(unused_access_nodes)
 
         def construct_output_for_nested_sdfg(
