@@ -174,7 +174,7 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
         assert isinstance(type_, ts.TypeSpec)
         domains = _read_domains(node)
         assert domains
-        exchange = im.call("halo_exchange")(self._close(node.args[0], scope), node.args[1])
+        exchange = im.call("halo_exchange")(self._close(node.args[0], scope), *node.args[1:])
         domain = domain_utils.domain_union(*domains)
         exchange.annex.domain = domain
         return self._store(exchange, type_, domain)
@@ -189,9 +189,9 @@ def extract_halo_exchanges(
     """
     Make every halo exchange a statement of its own.
 
-    With `g` computed on the owned points and `D` the domain the result is read on::
+    With `g` computed on the owned points and `D` the domain the result is stored on::
 
-        out ← f(halo_exchange(g(a), extent))  →  __tmp_0 @ D ← halo_exchange(g(a), extent)
+        out ← f(halo_exchange(g(a), extent, id))  →  __tmp_0 @ D ← halo_exchange(g(a), extent, id)
                                                  out ← f(__tmp_0)
 
     The statements are in the order of the exchanges in the expression, which does not depend on
@@ -200,8 +200,8 @@ def extract_halo_exchanges(
     A computed field bound by a `let` that an exchange needs is stored in a temporary on its
     inferred domain, and read from there everywhere::
 
-        let v = g(a) in f(v, halo_exchange(v, extent))  →  __tmp_0 @ V ← g(a)
-                                                           __tmp_1 @ D ← halo_exchange(__tmp_0, extent)
+        let v = g(a) in f(v, halo_exchange(v, extent, id))  →  __tmp_0 @ V ← g(a)
+                                                           __tmp_1 @ D ← halo_exchange(__tmp_0, extent, id)
                                                            out ← f(__tmp_0, __tmp_1)
 
     It must not be computed again in each statement: the inferred domain covers all reads, not

@@ -6,6 +6,7 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 import dataclasses
+from collections.abc import Mapping
 from typing import Optional, Self, TypeVar
 
 from gt4py.eve import PreserveLocationVisitor
@@ -16,7 +17,7 @@ from gt4py.next.iterator.ir_utils import (
     domain_utils,
     ir_makers as im,
 )
-from gt4py.next.iterator.transforms import infer_domain
+from gt4py.next.iterator.transforms import infer_domain, unread_halo_exchanges
 from gt4py.next.iterator.type_system import inference as type_inference
 from gt4py.next.type_system import type_info, type_specifications as ts
 
@@ -68,6 +69,16 @@ def _concat_where_with_explicit_broadcast(
     return new_node
 
 
+def _bind_halo_exchanges(pruned: itir.Expr, selected: itir.Expr) -> itir.Expr:
+    """Return `selected`, with `pruned` bound to a symbol that is not read if it has exchanges."""
+    exchanges = unread_halo_exchanges.halo_exchanges(pruned)
+    if not exchanges:
+        return selected
+    result = im.let(f"__halo_exchange_{exchanges[0].args[2]}", pruned)(selected)
+    result.annex.domain = selected.annex.domain
+    return result
+
+
 @dataclasses.dataclass
 class _PruneEmptyConcatWhere(PreserveLocationVisitor, visitors.ImmutableLeafSharingTranslator):
     """
@@ -82,6 +93,10 @@ class _PruneEmptyConcatWhere(PreserveLocationVisitor, visitors.ImmutableLeafShar
     This pass only applies if the true and false branch values are fields, not tuples of
     fields; `concat_where` expressions on tuples are left untouched. Execute
     `gt4py.next.iterator.transforms.concat_where.expand_tuple_args` before to prune them.
+
+    A pruned branch with halo exchanges is bound to a symbol that is not read. Execute
+    `unread_halo_exchanges.RemoveUnreadValues` afterwards to reduce it to the exchanges. If there
+    are any, `owned_domains` and `local_domains` are required, see `infer_domain.infer_expr`.
 
     >>> from gt4py.next import common
     >>> IDim = common.Dimension("IDim")
@@ -105,6 +120,8 @@ class _PruneEmptyConcatWhere(PreserveLocationVisitor, visitors.ImmutableLeafShar
 
     offset_provider: common.OffsetProvider | common.OffsetProviderType
     symbolic_domain_sizes: Optional[dict[str, itir.Expr]] = None
+    owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None
+    local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None
 
     @classmethod
     def apply(
@@ -113,9 +130,14 @@ class _PruneEmptyConcatWhere(PreserveLocationVisitor, visitors.ImmutableLeafShar
         *,
         offset_provider: common.OffsetProvider | common.OffsetProviderType,
         symbolic_domain_sizes: Optional[dict[str, itir.Expr]] = None,
+        owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
+        local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
     ) -> PRG:
         return cls(
-            offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
+            offset_provider=offset_provider,
+            symbolic_domain_sizes=symbolic_domain_sizes,
+            owned_domains=owned_domains,
+            local_domains=local_domains,
         ).visit(node)
 
     def visit_FunCall(self, node: itir.FunCall) -> itir.Expr:
@@ -146,6 +168,8 @@ class _PruneEmptyConcatWhere(PreserveLocationVisitor, visitors.ImmutableLeafShar
                     revisit_already_inferred=True,
                     offset_provider=self.offset_provider,
                     symbolic_domain_sizes=self.symbolic_domain_sizes,
+                    owned_domains=self.owned_domains,
+                    local_domains=self.local_domains,
                 )
                 return new_node
 
@@ -153,9 +177,9 @@ class _PruneEmptyConcatWhere(PreserveLocationVisitor, visitors.ImmutableLeafShar
                 return node
 
             if tb.annex.domain.empty():
-                return fb
+                return _bind_halo_exchanges(tb, fb)
             if fb.annex.domain.empty():
-                return tb
+                return _bind_halo_exchanges(fb, tb)
 
         return node
 

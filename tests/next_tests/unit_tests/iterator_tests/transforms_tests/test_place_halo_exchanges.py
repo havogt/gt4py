@@ -140,7 +140,7 @@ def _place_unchecked(program: itir.Program, is_available: IsAvailable) -> itir.P
         _normalize(program),
         offset_provider_type=OFFSET_PROVIDER_TYPE,
         uids=utils.IDGeneratorPool(),
-        halo=HaloDescription(is_available=is_available, owned_domains={}),
+        halo=HaloDescription(is_available=is_available, owned_domains={}, local_domains={}),
     )
 
 
@@ -346,7 +346,9 @@ class _ReplaceExchange(eve.NodeTranslator):
         node = self.generic_visit(node)
         if not is_exchange or index != self.index:
             return node
-        return node.args[0] if self.extent is None else im.halo_exchange(node.args[0], self.extent)
+        return (
+            node.args[0] if self.extent is None else im.halo_exchange(node.args[0], self.extent, 0)
+        )
 
 
 def _assert_valid_and_minimal(program: itir.Program, is_available: IsAvailable) -> None:
@@ -393,10 +395,14 @@ def test_exact_result() -> None:
     result = _place(testee, _up_to(1))
     arg = "__stencil_arg0"
     assert result.body[0].expr == im.as_fieldop(im.lambda_(arg)(im.deref(im.shift("E2C", 0)(arg))))(
-        im.halo_exchange(
-            im.as_fieldop(im.lambda_(arg)(im.deref(im.shift("C2E", 1)(arg))))("a"),
-            [("E2C",)],
-        )
+        im.let(
+            "__halo_exchange_0",
+            im.halo_exchange(
+                im.as_fieldop(im.lambda_(arg)(im.deref(im.shift("C2E", 1)(arg))))("a"),
+                [("E2C",)],
+                0,
+            ),
+        )("__halo_exchange_0")
     )
     assert result.body[0].expr.type == EDGE_FIELD
 
@@ -586,7 +592,7 @@ def test_horizontal_cartesian_offset_is_refused(dynamic_index: bool) -> None:
             _normalize(testee),
             offset_provider_type=OFFSET_PROVIDER_TYPE,
             uids=utils.IDGeneratorPool(),
-            halo=HaloDescription(is_available=_up_to(1), owned_domains={}),
+            halo=HaloDescription(is_available=_up_to(1), owned_domains={}, local_domains={}),
         )
 
 

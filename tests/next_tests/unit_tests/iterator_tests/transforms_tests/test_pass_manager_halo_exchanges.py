@@ -13,6 +13,7 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 
+from gt4py._core import definitions as core_defs
 from gt4py.next import common, constructors
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import (
@@ -20,7 +21,11 @@ from gt4py.next.iterator.ir_utils import (
     domain_utils,
     ir_makers as im,
 )
-from gt4py.next.iterator.transforms import pass_manager
+from gt4py.next.iterator.transforms import (
+    pass_manager,
+    place_halo_exchanges,
+    unread_halo_exchanges,
+)
 from gt4py.next.iterator.transforms.place_halo_exchanges import Chain, HaloDescription
 from gt4py.next.type_system import type_specifications as ts
 
@@ -58,10 +63,17 @@ def _domain() -> domain_utils.SymbolicDomain:
     )
 
 
+def _local_domains() -> dict[common.Dimension, domain_utils.SymbolicRange]:
+    return domain_utils.SymbolicDomain.from_expr(
+        im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, 6), Edge: (0, 7)})
+    ).ranges
+
+
 def _halo() -> HaloDescription:
     return HaloDescription(
         is_available=lambda name, chain: len(chain) <= 1,
         owned_domains=_domain().ranges,
+        local_domains=_local_domains(),
     )
 
 
@@ -238,6 +250,7 @@ def test_exchange_statements_are_rank_independent(kind: str, extract_temporaries
     halo = HaloDescription(
         is_available=lambda name, chain: name is None and len(chain) <= 1,
         owned_domains=_domain().ranges,
+        local_domains=_local_domains(),
     )
     results = [
         _run_driver(
@@ -312,7 +325,9 @@ def _dynamic_exchange_halo() -> HaloDescription:
             return False
         return True
 
-    return HaloDescription(is_available=is_available, owned_domains=_domain().ranges)
+    return HaloDescription(
+        is_available=is_available, owned_domains=_domain().ranges, local_domains=_local_domains()
+    )
 
 
 @pytest.mark.parametrize("extract_temporaries", [False, True])
@@ -479,3 +494,430 @@ def test_exchanged_tuple_is_needed_by_another_exchange(extract_temporaries: bool
     )
     result = _run_driver("common", testee, _halo(), extract_temporaries)
     assert len(_exchanges(result)) >= 2
+
+
+# Tests with values that differ between ranks. Inputs are valid on owned points only, everything
+# can be computed on the direct neighbors of owned points, too.
+
+
+def _rank_halo(**values: int) -> HaloDescription:
+    return HaloDescription(
+        is_available=lambda name, chain: name is None and len(chain) <= 1,
+        owned_domains=_domain().ranges,
+        local_domains=_local_domains(),
+        rank_dependent_params=values,
+    )
+
+
+def _sized_program(expr: itir.Expr) -> itir.Program:
+    """Program on fields with levels and the sizes `n`, `m` and `size` of horizontal regions."""
+    edge_field, cell_field = (ts.FieldType(dims=[dim, K], dtype=float64) for dim in (Edge, Cell))
+    return itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[
+            im.sym("a", edge_field),
+            im.sym("b", edge_field),
+            im.sym("c", cell_field),
+            im.sym("d", CELL_K_INT_FIELD),
+            *(im.sym(name, int32) for name in ("n", "m", "size")),
+            im.sym("flag", ts.ScalarType(kind=ts.ScalarKind.BOOL)),
+            im.sym("out", cell_field),
+        ],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=expr,
+                domain=im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, "size"), K: (1, 8)}),
+                target=im.ref("out"),
+            )
+        ],
+    )
+
+
+def _up_to_edge(size: itir.Expr | str, inside: itir.Expr | str, outside: itir.Expr | str):
+    return im.concat_where(im.less(im.axis_literal(Edge), size), inside, outside)
+
+
+def _region(size: itir.Expr | str) -> itir.Expr:
+    return _stencil(1.0, None)(_up_to_edge(size, "a", "b"))
+
+
+def _directly() -> itir.Expr:
+    return _stencil(2.0, "C2E", "C2E")(_region("n"), _region("m"))
+
+
+def _through_let() -> itir.Expr:
+    return im.let(("v", _region("n")), ("w", _region("m")))(
+        _stencil(2.0, "C2E", "C2E", None)("v", "w", _stencil(3.0, "C2E", "C2E")("v", "w"))
+    )
+
+
+def _through_function() -> itir.Expr:
+    return im.let("f", im.lambda_("s")(_region("s")))(
+        _stencil(2.0, "C2E", "C2E")(im.call("f")("n"), im.call("f")("m"))
+    )
+
+
+def _through_tuple() -> itir.Expr:
+    pair = im.as_fieldop(im.lambda_("x", "y")(im.make_tuple(im.deref("x"), im.deref("y"))))
+
+    def element(i: int, size: str) -> itir.Expr:
+        return im.tuple_get(i, pair(_up_to_edge(size, "a", "b"), "a"))
+
+    return im.let("t", im.make_tuple(element(0, "n"), element(1, "m")))(
+        _stencil(2.0, "C2E", "C2E")(im.tuple_get(0, "t"), im.tuple_get(1, "t"))
+    )
+
+
+def _with_dynamic_vertical_shift() -> itir.Expr:
+    stencil = im.lambda_("x", "k", "v", "w")(
+        im.plus(
+            im.deref(im.shift(im.cartesian_offset(K, K), im.deref("k"))("x")),
+            im.plus(
+                im.deref(im.shift("C2E", 0)("v")),
+                im.multiplies_(2.0, im.deref(im.shift("C2E", 1)("w"))),
+            ),
+        )
+    )
+    return im.as_fieldop(stencil)(_stencil(1.0, None)("c"), "d", _region("n"), _region("m"))
+
+
+def _vertical_ranges(exchange: itir.FunCall) -> dict:
+    return {
+        dim: range_
+        for dim, range_ in exchange.annex.domain.ranges.items()
+        if dim.kind == common.DimensionKind.VERTICAL
+    }
+
+
+def _assert_nothing_empty(program: itir.Program) -> None:
+    domains = []
+    for node in program.pre_walk_values().if_isinstance(itir.FunCall):
+        if cpm.is_applied_as_fieldop(node):
+            domains.append(domain_utils.SymbolicDomain.from_expr(node.fun.args[1]))
+        if cpm.is_call_to(node, "concat_where"):
+            domains += [branch.annex.domain for branch in node.args[1:]]
+    assert domains
+    assert not any(domain.empty() for domain in domains)
+
+
+def _exchanges_by_id(program: itir.Program) -> dict[int, list[Chain]]:
+    exchanges = {int(e.args[2].value): _extent(e) for e in _exchanges(program)}
+    assert len(exchanges) == len(_exchanges(program))
+    return exchanges
+
+
+RANKS = [
+    {"n": 3, "m": 5, "size": 4},
+    {"n": 5, "m": 5, "size": 4},
+    {"n": 0, "m": 7, "size": 4},
+    {"n": 0, "m": 0, "size": 3},
+]
+
+
+def _run_on_ranks(driver: str, expr: itir.Expr) -> list[itir.Program]:
+    """Check that all ranks have the same exchanges and return their programs."""
+    program = _sized_program(expr)
+    results = [_run_driver(driver, program, _rank_halo(**values)) for values in RANKS]
+    assert all(result.params == program.params for result in results)
+    exchanges = [_exchanges_by_id(result) for result in results]
+    assert exchanges[1:] == exchanges[:-1]
+    if driver == "fieldview":
+        for result in results:
+            _assert_nothing_empty(result)
+        vertical_ranges = [
+            {e.args[2]: _vertical_ranges(e) for e in _exchanges(result)} for result in results
+        ]
+        assert vertical_ranges[1:] == vertical_ranges[:-1]
+        for exchange in (e for result in results for e in _exchanges(result)):
+            for dim, range_ in exchange.annex.domain.ranges.items():
+                assert dim == K or range_ == _local_domains()[dim]
+    return results
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        _directly,
+        _through_let,
+        _through_function,
+        _through_tuple,
+        _with_dynamic_vertical_shift,
+    ],
+)
+def test_coinciding_sizes_do_not_merge_exchanges(
+    driver: str, make_expr: Callable[[], itir.Expr]
+) -> None:
+    for result in _run_on_ranks(driver, make_expr()):
+        assert list(_exchanges_by_id(result).values()).count([("C2E",)]) == 2
+
+
+def test_coinciding_literals_merge_exchanges() -> None:
+    halo = _rank_halo(**RANKS[1])
+    program = place_halo_exchanges.substitute_rank_dependent_params(
+        _sized_program(_directly()), halo
+    )
+    result = _run_driver("fieldview", program, _rank_halo())
+    assert len(_exchanges(result)) == 1
+
+
+def _exchange_in_region(levels: itir.Expr | None = None) -> itir.Expr:
+    cells = _stencil(1.0, "C2E")("a")
+    region = _stencil(2.0, "E2C")(cells)
+    if levels is not None:
+        region = im.concat_where(levels, region, "b")
+    return _stencil(3.0, "C2E")(_stencil(4.0, None)(_up_to_edge("n", region, "b")))
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_exchange_in_region_that_is_empty_on_some_ranks(driver: str) -> None:
+    levels = im.less(im.axis_literal(K), 3)
+    for expr in (_exchange_in_region(), _exchange_in_region(levels)):
+        for result in _run_on_ranks(driver, expr):
+            assert len(_exchanges(result)) == 3
+
+
+def test_exchanged_value_selected_by_a_region() -> None:
+    region = _up_to_edge("n", _stencil(2.0, "E2C")("c"), "b")
+    results = _run_on_ranks("fieldview", _stencil(3.0, "C2E")(region))
+    for result, values in zip(results, RANKS, strict=True):
+        assert len(_exchanges(result)) == 3
+        concat_wheres = [
+            node
+            for node in result.pre_walk_values().if_isinstance(itir.FunCall)
+            if cpm.is_call_to(node, "concat_where")
+        ]
+        assert len(concat_wheres) == (0 < values["n"] < values["size"])
+        for concat_where in concat_wheres:
+            # the region, not the points the exchanged value is stored on
+            region_domain = concat_where.args[1].annex.domain
+            assert region_domain.ranges[Edge] == domain_utils.SymbolicRange(
+                im.ensure_expr(0), im.ensure_expr(values["n"])
+            )
+
+
+def test_value_only_read_in_a_region_is_not_computed_where_the_region_is_empty() -> None:
+    region = _stencil(1.0, None, None, "E2C")("v", _stencil(6.0, None)("v"), "c")
+    expr = im.let("v", _stencil(5.0, None)("a"))(
+        _stencil(2.0, "C2E")(_stencil(4.0, None)(_up_to_edge("n", region, "b")))
+    )
+    for result, values in zip(_run_on_ranks("fieldview", expr), RANKS, strict=True):
+        assert ("5.0" in str(result)) == (values["n"] > 0)
+
+
+def test_vertical_range_of_exchange_in_empty_region() -> None:
+    results = _run_on_ranks("fieldview", _exchange_in_region(im.less(im.axis_literal(K), 3)))
+    for result in results:
+        ranges = [_vertical_ranges(exchange)[K] for exchange in _exchanges(result)]
+        assert domain_utils.SymbolicRange(im.ensure_expr(1), im.ensure_expr(3)) in ranges
+
+
+def test_exchange_on_no_level_is_removed_on_all_ranks() -> None:
+    expr = _up_to_edge("m", _stencil(2.0, "E2C")(_stencil(1.0, "C2E")("a")), "b")
+    expr = im.concat_where(im.less(im.axis_literal(K), 0), expr, "b")
+    for result in _run_on_ranks("fieldview", _stencil(3.0, "C2E")(_stencil(4.0, None)(expr))):
+        assert list(_exchanges_by_id(result).values()) == [[("C2E",)]]
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_exchange_in_branch_of_runtime_condition_in_empty_region(driver: str) -> None:
+    region = im.if_("flag", _stencil(2.0, "E2C")(_stencil(1.0, "C2E")("a")), "b")
+    expr = _stencil(3.0, "C2E")(_stencil(4.0, None)(_up_to_edge("n", region, "b")))
+    for result in _run_on_ranks(driver, expr):
+        assert len(_exchanges(result)) == 3
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_conditional_exchange_in_empty_region_computes_nothing_in_the_other_branch(
+    driver: str,
+) -> None:
+    cells = _stencil(6.0, "C2E")(_stencil(7.0, None)("a"))
+    region = im.if_(
+        "flag", _stencil(2.0, "E2C")(_stencil(1.0, "C2E")(_stencil(5.0, "E2C")(cells))), "b"
+    )
+    expr = _stencil(3.0, "C2E")(_stencil(4.0, None)(_up_to_edge("n", region, "b")))
+    for result, values in zip(_run_on_ranks(driver, expr), RANKS, strict=True):
+        conditionals = [
+            node
+            for node in result.pre_walk_values().if_isinstance(itir.FunCall)
+            if cpm.is_call_to(node, "if_")
+        ]
+        if driver == "fieldview" and values["n"] == 0:
+            (conditional,) = conditionals
+            assert len(_exchanges(conditional.args[1])) == 4
+            constant = conditional.args[2]
+            assert cpm.is_applied_as_fieldop(constant)
+            assert not constant.args
+            assert constant.fun.args[0] == im.lambda_()(im.literal_from_value(0.0))
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_rank_dependent_params_give_the_same_domains_as_literals(driver: str) -> None:
+    halo = _rank_halo(**RANKS[0])
+    program = _sized_program(_directly())
+    literals = place_halo_exchanges.substitute_rank_dependent_params(program, halo)
+    assert _run_driver(driver, program, halo) == _run_driver(driver, literals, _rank_halo())
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+@pytest.mark.parametrize("is_enabled", [True, False])
+def test_configuration_flag_switches_exchange_off(driver: str, is_enabled: bool) -> None:
+    plain = _stencil(1.0, None)("c")
+    expr = im.if_(is_enabled, _stencil(2.0, "C2E")(_region("n")), plain)
+    for result in _run_on_ranks(driver, expr):
+        assert len(_exchanges(result)) == is_enabled
+
+
+_SIZE_CONDITION = im.less("n", 4)
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+@pytest.mark.parametrize("through_let", [True, False])
+def test_field_level_if_on_size_raises(driver: str, through_let: bool) -> None:
+    condition = im.and_(im.less("s", 4), im.less(1, "s")) if through_let else _SIZE_CONDITION
+    expr = im.if_(condition, _directly(), "c")
+    if through_let:
+        expr = im.let("s", im.plus("n", 1))(expr)
+    with pytest.raises(ValueError, match="condition of an 'if_' on fields"):
+        _run_driver(driver, _sized_program(expr), _rank_halo(**RANKS[0]))
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+@pytest.mark.parametrize("where", ["domain", "stencil", "scalar_argument"])
+def test_scalar_if_on_size_is_accepted(driver: str, where: str) -> None:
+    if where == "domain":
+        expr = _stencil(2.0, "C2E")(_region(im.if_(_SIZE_CONDITION, "n", "m")))
+    elif where == "stencil":
+        stencil = im.lambda_("x", "s")(
+            im.if_(
+                im.less(im.deref("s"), 4),
+                im.deref(im.shift("C2E", 0)(im.shift(im.cartesian_offset(K, K), 1)("x"))),
+                im.deref(im.shift("C2E", 0)("x")),
+            )
+        )
+        expr = im.as_fieldop(stencil)(_region("n"), "n")
+    else:
+        scale = im.as_fieldop(im.lambda_("x", "s")(im.multiplies_(im.deref("x"), im.deref("s"))))
+        expr = _stencil(2.0, "C2E")(scale("a", im.if_(_SIZE_CONDITION, 1.0, 2.0)))
+    for result in _run_on_ranks(driver, expr):
+        assert len(_exchanges(result)) == 1
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_vertical_bound_with_size_raises(driver: str) -> None:
+    with pytest.raises(ValueError, match="vertical bound"):
+        _run_driver(
+            driver,
+            _sized_program(_exchange_in_region(im.less(im.axis_literal(K), "n"))),
+            _rank_halo(**RANKS[0]),
+        )
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_unknown_rank_dependent_param_raises(driver: str) -> None:
+    with pytest.raises(ValueError, match="'unknown'"):
+        _run_driver(driver, _sized_program(_directly()), _rank_halo(**RANKS[0], unknown=1))
+
+
+def test_second_run_raises() -> None:
+    halo = _rank_halo(**RANKS[0])
+    result = _run_driver("fieldview", _sized_program(_directly()), halo)
+    with pytest.raises(ValueError, match="already contains halo exchanges"):
+        _run_driver("fieldview", result, halo)
+
+
+@pytest.mark.parametrize(
+    ("type_", "value", "literal"),
+    [
+        ("int32", np.int64(3), "3"),
+        ("int64", 3, "3"),
+        ("int64", np.int32(3), "3"),
+        ("bool", np.bool_(True), "True"),
+        ("float64", 3, "3.0"),
+        ("float32", 0.5, "0.5"),
+    ],
+)
+def test_value_of_rank_dependent_param_gets_the_type_of_the_param(
+    type_: str, value: core_defs.Scalar, literal: str
+) -> None:
+    program = _sized_program(im.ref("n"))
+    program.params = [im.sym("n", type_) if p.id == "n" else p for p in program.params]
+    actual = place_halo_exchanges.substitute_rank_dependent_params(program, _rank_halo(n=value))
+    assert actual.body[0].expr == im.literal(literal, type_)
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_numpy_sizes(driver: str) -> None:
+    program = _sized_program(im.let("s", im.plus("n", 1))(_stencil(2.0, "C2E")(_region("s"))))
+    results = [
+        _run_driver(driver, program, _rank_halo(**{k: type_(v) for k, v in RANKS[0].items()}))
+        for type_ in (int, np.int64)
+    ]
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize(
+    ("type_", "value"),
+    [
+        ("int32", 2**31),
+        ("int32", np.int64(-(2**31) - 1)),
+        ("int32", 3.0),
+        ("int32", True),
+        ("bool", 1),
+        ("float32", 1e300),
+        ("float64", False),
+    ],
+)
+def test_value_of_rank_dependent_param_that_does_not_fit_raises(
+    type_: str, value: core_defs.Scalar
+) -> None:
+    program = _sized_program(im.ref("n"))
+    program.params = [im.sym("n", type_) if p.id == "n" else p for p in program.params]
+    with pytest.raises(ValueError, match="rank-dependent parameter 'n' does not fit"):
+        place_halo_exchanges.substitute_rank_dependent_params(program, _rank_halo(n=value))
+
+
+def test_rank_dependent_param_that_is_a_field_raises() -> None:
+    with pytest.raises(ValueError, match="'a' is not a scalar"):
+        _run_driver("fieldview", _sized_program(_directly()), _rank_halo(a=1))
+
+
+@pytest.mark.parametrize("change", ["lost", "duplicated", "renumbered", "other_extent"])
+def test_changed_exchanges_raise(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    original = unread_halo_exchanges.only_halo_exchanges
+
+    def only_halo_exchanges(expr: itir.Expr) -> itir.Expr | None:
+        result = original(expr)
+        if result is None or change == "lost":
+            return None
+        if change == "duplicated":
+            return im.make_tuple(result, result)
+        exchange = _exchanges(result)[0]
+        if change == "renumbered":
+            return im.halo_exchange(exchange.args[0], _extent(exchange), 7)
+        other_extent = im.halo_exchange(exchange.args[0], [("C2E", "E2C")], 0)
+        return other_extent.copy(update={"args": [*other_extent.args[:2], exchange.args[2]]})
+
+    monkeypatch.setattr(unread_halo_exchanges, "only_halo_exchanges", only_halo_exchanges)
+    with pytest.raises(RuntimeError, match="lost, duplicated or changed"):
+        _run_driver("fieldview", _sized_program(_exchange_in_region()), _rank_halo(**RANKS[2]))
+
+
+@pytest.mark.parametrize("fault", ["removes_another_one", "removes_none"])
+def test_fault_when_removing_exchanges_without_levels_raises(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    class Faulty(unread_halo_exchanges.RemoveHaloExchanges):
+        def __init__(self, ids: set[itir.Expr]):
+            super().__init__(ids | {im.literal_from_value(0)} if fault != "removes_none" else set())
+
+    region = _exchange_in_region(im.less(im.axis_literal(K), 0))
+    monkeypatch.setattr(unread_halo_exchanges, "RemoveHaloExchanges", Faulty)
+    with pytest.raises(RuntimeError, match="lost, duplicated or changed"):
+        _run_driver(
+            "fieldview",
+            _sized_program(_exchange_in_region() if fault != "removes_none" else region),
+            _rank_halo(**RANKS[0]),
+        )

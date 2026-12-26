@@ -612,17 +612,21 @@ def broadcast(expr: ExprLike, dims: Iterable[common.Dimension]) -> itir.FunCall:
     return call("broadcast")(expr, make_tuple(*(axis_literal(dim) for dim in dims)))
 
 
-def halo_exchange(expr: ExprLike, chains: Iterable[Iterable[str]]) -> itir.FunCall:
+def halo_exchange(expr: ExprLike, chains: Iterable[Iterable[str]], id_: int) -> itir.FunCall:
     """
     Create a halo_exchange FunCall of `expr` for the points at the end of the neighbor `chains`.
 
+    Exchanges with different `id_` are different messages.
+
     Examples
     --------
-    >>> str(halo_exchange("a", (("E2C2V", "V2E"),)))
-    'halo_exchange(a, {{E2C2Vₒ, V2Eₒ}})'
+    >>> str(halo_exchange("a", (("E2C2V", "V2E"),), 0))
+    'halo_exchange(a, {{E2C2Vₒ, V2Eₒ}}, 0)'
     """
     return call("halo_exchange")(
-        expr, make_tuple(*(make_tuple(*(ensure_offset(o) for o in chain)) for chain in chains))
+        expr,
+        make_tuple(*(make_tuple(*(ensure_offset(o) for o in chain)) for chain in chains)),
+        literal(str(id_), builtins.INTEGER_INDEX_BUILTIN),
     )
 
 

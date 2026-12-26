@@ -188,13 +188,14 @@ def expression_test_cases():
         (im.shift(Ioff, 1)(im.ref("it", it_ijk_type)), it_ijk_type),
         # halo_exchange
         (
-            im.halo_exchange(im.ref("inp", float_edge_field), (("V2E",),)),
+            im.halo_exchange(im.ref("inp", float_edge_field), (("V2E",),), 0),
             float_edge_field,
         ),
         (
             im.halo_exchange(
                 im.ref("inp", ts.TupleType(types=[float_edge_field, float_vertex_field])),
                 (("V2E",),),
+                0,
             ),
             ts.TupleType(types=[float_edge_field, float_vertex_field]),
         ),

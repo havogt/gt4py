@@ -16,7 +16,10 @@ import itertools
 from collections.abc import Callable, Iterable, Mapping
 from typing import TypeAlias
 
+import numpy as np
+
 from gt4py import eve
+from gt4py._core import definitions as core_defs
 from gt4py.next import common, utils
 from gt4py.next.iterator import builtins, ir as itir
 from gt4py.next.iterator.ir_utils import (
@@ -24,7 +27,12 @@ from gt4py.next.iterator.ir_utils import (
     domain_utils,
     ir_makers as im,
 )
-from gt4py.next.iterator.transforms import trace_shifts
+from gt4py.next.iterator.transforms import (
+    remap_symbols,
+    symbol_ref_utils,
+    trace_shifts,
+    unread_halo_exchanges,
+)
 from gt4py.next.iterator.transforms.cse import CommonSubexpressionElimination
 from gt4py.next.iterator.type_system import inference as type_inference
 from gt4py.next.type_system import type_info, type_specifications as ts
@@ -46,10 +54,15 @@ class HaloDescription:
             are computed on all points along a chain, it is also asked for the points on the way.
             The answers must be the same on all ranks.
         owned_domains: The points owned by this rank, for every horizontal dimension.
+        local_domains: The points stored on this rank, owned or not, for every horizontal dimension.
+        rank_dependent_params: The values on this rank of the scalar program parameters that may
+            have other values on other ranks, such as the bounds of horizontal domains.
     """
 
     is_available: IsAvailable
     owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange]
+    local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange]
+    rank_dependent_params: Mapping[str, core_defs.Scalar] = dataclasses.field(default_factory=dict)
 
 
 class InfeasibleHaloExchangeError(ValueError):
@@ -431,23 +444,32 @@ class _CanonicalizeStencilParams(eve.PreserveLocationVisitor, eve.NodeTranslator
 class _InsertExchanges(eve.PreserveLocationVisitor, eve.NodeTranslator):
     PRESERVED_ANNEX_ATTRS = ("domain",)
 
-    #: Extents of the computed values to exchange, by `id` of the expression.
-    extents: dict[int, list[Chain]]
+    #: Extent and id of the exchange of each computed value, by `id` of the expression.
+    exchanges: dict[int, tuple[list[Chain], int]]
 
     def visit_FunCall(self, node: itir.FunCall) -> itir.FunCall:
-        extent = self.extents.get(id(node))
+        exchange = self.exchanges.get(id(node))
         node = self.generic_visit(node)
-        return node if extent is None else im.halo_exchange(node, extent)
+        if exchange is None:
+            return node
+        # The domain in the annex of an exchange is the one the result is stored on, and that of a
+        # reference the one it is read on, e.g. in a branch of a `concat_where`.
+        _, id_ = exchange
+        name = f"__halo_exchange_{id_}"
+        return im.let(name, im.halo_exchange(node, *exchange))(name)
 
 
 def _exchange_input(
-    expr: itir.Expr, type_: ts.TypeSpec, extents: Mapping[itir.Expr, list[Chain]]
+    expr: itir.Expr, type_: ts.TypeSpec, exchanges: Mapping[itir.Expr, tuple[list[Chain], int]]
 ) -> itir.Expr:
-    if expr in extents:
-        return im.halo_exchange(expr, extents[expr])
+    if expr in exchanges:
+        return im.halo_exchange(expr, *exchanges[expr])
     if isinstance(type_, ts.TupleType):
         return im.make_tuple(
-            *(_exchange_input(im.tuple_get(i, expr), t, extents) for i, t in enumerate(type_.types))
+            *(
+                _exchange_input(im.tuple_get(i, expr), t, exchanges)
+                for i, t in enumerate(type_.types)
+            )
         )
     return expr
 
@@ -468,6 +490,85 @@ def _check_no_horizontal_displacement(
             raise NotImplementedError("Cartesian offsets in horizontal dimensions.")
 
 
+def _param_literal(param: itir.Sym, value: core_defs.Scalar) -> itir.Literal:
+    """Return `value` as a literal of the type of `param`."""
+    type_ = param.type
+    if not isinstance(type_, ts.ScalarType):
+        raise ValueError(f"The rank-dependent parameter '{param.id}' is not a scalar.")
+    is_bool = isinstance(value, (bool, np.bool_))
+    if type_.kind == ts.ScalarKind.BOOL:
+        fits = is_bool
+    else:
+        kinds = (int, np.integer) if type_info.is_integral(type_) else (int, float, np.number)
+        lower, upper = type_info.arithmetic_bounds(type_)
+        fits = not is_bool and isinstance(value, kinds) and bool(lower <= value <= upper)
+    if not fits:
+        raise ValueError(
+            f"The value '{value!r}' of the rank-dependent parameter '{param.id}' does not fit its "
+            f"type '{type_}'."
+        )
+    return im.literal(str(np.dtype(type_.kind.name.lower()).type(value)), type_)
+
+
+def substitute_rank_dependent_params(program: itir.Program, halo: HaloDescription) -> itir.Program:
+    """Replace the reads of the rank-dependent parameters by their values, keeping the parameters."""
+    unknown = halo.rank_dependent_params.keys() - {str(param.id) for param in program.params}
+    if unknown:
+        raise ValueError(f"Rank-dependent parameters {sorted(unknown)} are not in the program.")
+    values = {
+        str(param.id): _param_literal(param, halo.rank_dependent_params[str(param.id)])
+        for param in program.params
+        if str(param.id) in halo.rank_dependent_params
+    }
+    return program.copy(
+        update={
+            "body": remap_symbols.RemapSymbolRefs().visit(program.body, symbol_map=values),
+        }
+    )
+
+
+class _CheckRankIndependence(eve.NodeVisitor):
+    """Check that `names` do not decide which exchanges are executed and on which levels."""
+
+    def visit_FunCall(self, node: itir.FunCall, *, names: frozenset[str]) -> None:
+        def depends_on_rank(expr: itir.Expr) -> bool:
+            return not names.isdisjoint(symbol_ref_utils.collect_symbol_refs(expr))
+
+        if cpm.is_let(node):
+            assert isinstance(node.fun, itir.Lambda)
+            self.visit(node.args, names=names)
+            params = {
+                str(param.id): depends_on_rank(arg)
+                for param, arg in zip(node.fun.params, node.args, strict=True)
+            }
+            dependent = {name for name, is_dependent in params.items() if is_dependent}
+            self.visit(node.fun.expr, names=(names - params.keys()) | dependent)
+            return
+
+        if (
+            cpm.is_call_to(node, "if_")
+            and isinstance(node.type, (ts.FieldType, ts.TupleType))
+            and any(
+                isinstance(el, ts.FieldType) for el in type_info.primitive_constituents(node.type)
+            )
+            and depends_on_rank(node.args[0])
+        ):
+            raise ValueError(
+                "The condition of an 'if_' on fields depends on a rank-dependent parameter, so the "
+                "halo exchanges or the levels they exchange may differ between ranks: "
+                f"'{node.args[0]}'."
+            )
+        if any(
+            isinstance(arg, itir.AxisLiteral) and arg.kind == common.DimensionKind.VERTICAL
+            for arg in node.args
+        ) and depends_on_rank(node):
+            raise ValueError(
+                "A vertical bound depends on a rank-dependent parameter, so ranks may exchange "
+                f"different levels: '{node}'."
+            )
+        self.generic_visit(node, names=names)
+
+
 def place_halo_exchanges(
     program: itir.Program,
     *,
@@ -481,7 +582,7 @@ def place_halo_exchanges(
     With `f` and `g` reading their argument on the neighbors, and only one level of neighbors
     available::
 
-        out ← f(g(a))  →  out ← f(halo_exchange(g(a), extent))
+        out ← f(g(a))  →  out ← f(let x = halo_exchange(g(a), extent, id) in x)
 
     The cost of a set is, in lexicographic order, the number of exchanged fields, the summed
     length of the chains in the extents and the number of these chains. Among equal ones, the
@@ -492,8 +593,14 @@ def place_halo_exchanges(
     The placement depends on the program and the answers of `is_available` only. It is the same
     on all ranks if these are. Common subexpressions are merged by equality, so programs that
     differ between ranks in literals, such as static domains and `concat_where` conditions, may
-    get different placements. Values are computed on halo points, too, so the conditions of a
-    `concat_where` must select the same branch there as on the rank that owns the point.
+    get different placements. This is avoided for the parameters in `halo.rank_dependent_params`,
+    which are replaced by their values after the placement. Rank-dependent literals that are
+    already in `program` are the responsibility of the caller. Values are computed on halo points,
+    too, so the conditions of a `concat_where` must select the same branch there as on the rank
+    that owns the point.
+
+    Each exchange is bound by a `let` and gets an id of its own, numbered in the order of the data
+    flow. The ids are the same on all ranks if the placement is.
 
     Args:
         program: A single `SetAt` without halo exchanges. Function definitions must be inlined,
@@ -501,15 +608,19 @@ def place_halo_exchanges(
             eliminated.
         offset_provider_type: The offset provider type.
         uids: The generator for names of extracted common subexpressions.
-        halo: Where values are available without an exchange.
+        halo: Where values are available without an exchange, and what depends on the rank.
 
     Returns:
         The program with the exchanges.
 
     Raises:
         InfeasibleHaloExchangeError: If no set of exchanges is sufficient.
-        ValueError: If `program` is not a single `SetAt`.
+        ValueError: If `program` is not a single `SetAt` or already contains halo exchanges, if
+            the condition of an `if_` on fields or a vertical bound depends on a rank-dependent
+            parameter, or if the value of such a parameter does not fit its type.
     """
+    if unread_halo_exchanges.halo_exchanges(program):
+        raise ValueError("The program already contains halo exchanges.")
     if len(program.body) != 1 or not isinstance(program.body[0], itir.SetAt):
         raise ValueError("Expected a program consisting of a single 'SetAt' statement.")
     _check_no_horizontal_displacement(program, offset_provider_type)
@@ -523,9 +634,11 @@ def place_halo_exchanges(
     graph = _Graph.from_program(program, offset_provider_type)
     extents = _PlacementSearch(graph, _on_whole_chain(halo.is_available)).run()
 
-    exchanged = [(graph.values[i], extent) for i, extent in extents.items()]
-    computed = {id(v.expr): extent for v, extent in exchanged if v.input_name is None}
-    inputs = {v.expr: extent for v, extent in exchanged if v.input_name is not None}
+    exchanged = [
+        (graph.values[i], (extent, id_)) for id_, (i, extent) in enumerate(extents.items())
+    ]
+    computed = {id(v.expr): exchange for v, exchange in exchanged if v.input_name is None}
+    inputs = {v.expr: exchange for v, exchange in exchanged if v.input_name is not None}
     input_names = {v.input_name for v, _ in exchanged}
 
     (stmt,) = program.body
@@ -546,4 +659,9 @@ def place_halo_exchanges(
         body=[itir.SetAt(expr=expr, domain=stmt.domain, target=stmt.target)],
         location=program.location,
     )
-    return type_inference.infer(program, offset_provider_type=offset_provider_type)
+    program = type_inference.infer(program, offset_provider_type=offset_provider_type)
+
+    _CheckRankIndependence().visit(program.body, names=frozenset(halo.rank_dependent_params))
+    return type_inference.infer(
+        substitute_rank_dependent_params(program, halo), offset_provider_type=offset_provider_type
+    )

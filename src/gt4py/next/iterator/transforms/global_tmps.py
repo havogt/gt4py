@@ -319,6 +319,7 @@ def create_global_tmps(
     *,
     uids: next_utils.IDGeneratorPool,
     owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
+    local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
 ) -> itir.Program:
     """
     Given an `itir.Program` create temporaries for intermediate values.
@@ -337,6 +338,7 @@ def create_global_tmps(
         # See :class:`infer_domain.infer_expr` for details.
         keep_existing_domains=True,
         owned_domains=owned_domains,
+        local_domains=local_domains,
     )
     program = type_inference.infer(
         program, offset_provider_type=common.offset_provider_to_type(offset_provider)

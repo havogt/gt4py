@@ -6,6 +6,7 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 import warnings
+from collections import Counter
 from typing import Optional, Protocol
 
 from gt4py.next import common, utils
@@ -27,6 +28,7 @@ from gt4py.next.iterator.transforms import (
     prune_empty_concat_where,
     remove_broadcast,
     symbol_ref_utils,
+    unread_halo_exchanges,
 )
 from gt4py.next.iterator.transforms.collapse_list_get import CollapseListGet
 from gt4py.next.iterator.transforms.collapse_tuple import CollapseTuple
@@ -131,6 +133,11 @@ def _process_symbolic_domains_option(
     return symbolic_domain_sizes
 
 
+def _exchange_signatures(exchanges: list[itir.FunCall]) -> Counter[tuple[itir.Expr, itir.Expr]]:
+    """Return the extent and the id of each halo exchange."""
+    return Counter((exchange.args[1], exchange.args[2]) for exchange in exchanges)
+
+
 # TODO(tehrengruber): Revisit interface to configure temporary extraction. We currently forward
 #  `extract_temporaries` and `temporary_extraction_heuristics` which is inconvenient.
 def apply_common_transforms(
@@ -157,7 +164,10 @@ def apply_common_transforms(
     offset_provider_type = common.offset_provider_to_type(offset_provider)
 
     symbolic_domain_sizes = _process_symbolic_domains_option(
-        ir, offset_provider, symbolic_domain_sizes, use_max_domain_range_on_unstructured_shift
+        ir if halo is None else place_halo_exchanges.substitute_rank_dependent_params(ir, halo),
+        offset_provider,
+        symbolic_domain_sizes,
+        use_max_domain_range_on_unstructured_shift,
     )
 
     uids = utils.IDGeneratorPool()
@@ -192,6 +202,7 @@ def apply_common_transforms(
         offset_provider=offset_provider,
         symbolic_domain_sizes=symbolic_domain_sizes,
         owned_domains=halo.owned_domains if halo is not None else None,
+        local_domains=halo.local_domains if halo is not None else None,
     )
     if halo is not None:
         ir = extract_halo_exchanges.extract_halo_exchanges(
@@ -249,6 +260,7 @@ def apply_common_transforms(
             symbolic_domain_sizes=symbolic_domain_sizes,
             uids=uids,
             owned_domains=halo.owned_domains if halo is not None else None,
+            local_domains=halo.local_domains if halo is not None else None,
         )
 
     ir = NormalizeShifts().visit(ir)
@@ -293,7 +305,10 @@ def apply_fieldview_transforms(
     uids = utils.IDGeneratorPool()
 
     symbolic_domain_sizes = _process_symbolic_domains_option(
-        ir, offset_provider, None, use_max_domain_range_on_unstructured_shift
+        ir if halo is None else place_halo_exchanges.substitute_rank_dependent_params(ir, halo),
+        offset_provider,
+        None,
+        use_max_domain_range_on_unstructured_shift,
     )
 
     ir = inline_fundefs.inline_fundefs(ir)
@@ -315,6 +330,7 @@ def apply_fieldview_transforms(
         ir = place_halo_exchanges.place_halo_exchanges(
             ir, offset_provider_type=offset_provider_type, uids=uids, halo=halo
         )
+        placed_exchanges = unread_halo_exchanges.halo_exchanges(ir)
 
     ir = infer_domain_ops.InferDomainOps.apply(ir)
     ir = concat_where.canonicalize_domain_argument(ir)
@@ -325,11 +341,29 @@ def apply_fieldview_transforms(
         symbolic_domain_sizes=symbolic_domain_sizes,
         offset_provider=offset_provider,
         owned_domains=halo.owned_domains if halo is not None else None,
+        local_domains=halo.local_domains if halo is not None else None,
     )
-    # Every rank must participate in exchanges, even in branches empty on this rank.
-    if halo is None:
-        ir = prune_empty_concat_where.prune_empty_concat_where(
-            ir, offset_provider=offset_provider, symbolic_domain_sizes=symbolic_domain_sizes
-        )
+    if halo is not None:
+        without_levels = unread_halo_exchanges.halo_exchanges_without_levels(ir)
+        ir = unread_halo_exchanges.RemoveHaloExchanges(
+            ids={exchange.args[2] for exchange in without_levels}
+        ).visit(ir)
+    ir = prune_empty_concat_where.prune_empty_concat_where(
+        ir,
+        offset_provider=offset_provider,
+        symbolic_domain_sizes=symbolic_domain_sizes,
+        owned_domains=halo.owned_domains if halo is not None else None,
+        local_domains=halo.local_domains if halo is not None else None,
+    )
+    if halo is not None:
+        ir = unread_halo_exchanges.RemoveUnreadValues().visit(ir)
     ir = remove_broadcast.RemoveBroadcast.apply(ir)
+    if halo is not None:
+        exchanges = unread_halo_exchanges.halo_exchanges(ir)
+        if _exchange_signatures(exchanges + without_levels) != _exchange_signatures(
+            placed_exchanges
+        ):
+            raise RuntimeError(
+                "Halo exchanges were lost, duplicated or changed after their placement."
+            )
     return ir

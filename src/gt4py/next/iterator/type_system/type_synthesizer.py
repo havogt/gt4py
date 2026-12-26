@@ -622,8 +622,9 @@ def as_fieldop(
 
 @_register_builtin_type_synthesizer
 def halo_exchange(
-    field: ts.FieldType | ts.TupleType | ts.DeferredType, extent: ts.TupleType
+    field: ts.FieldType | ts.TupleType | ts.DeferredType, extent: ts.TupleType, id_: ts.ScalarType
 ) -> ts.FieldType | ts.TupleType | ts.DeferredType:
+    assert type_info.is_integral(id_)
     assert all(
         isinstance(offset, it_ts.OffsetLiteralType) and isinstance(offset.value, str)
         for chain in extent

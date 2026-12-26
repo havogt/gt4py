@@ -506,7 +506,7 @@ BUILTINS = {
     "cast_",
     "deref",
     "get_domain_range",
-    "halo_exchange",  # `halo_exchange(field, extent)` updates `field` on the points not owned by this rank that are reached by the neighbor chains in `extent`
+    "halo_exchange",  # `halo_exchange(field, extent, id)` updates `field` on the points not owned by this rank that are reached by the neighbor chains in `extent`; exchanges with different `id` are different messages
     "if_",
     "index",  # `index(dim)` creates a dim-field that has the current index at each point
     "shift",

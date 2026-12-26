@@ -64,6 +64,7 @@ class InferenceOptions(typing.TypedDict):
     keep_existing_domains: bool
     revisit_already_inferred: bool
     owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None
+    local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None
 
 
 class DomainAnnexDebugger(eve.NodeVisitor):
@@ -189,6 +190,7 @@ def _infer_as_fieldop(
     keep_existing_domains: bool,
     revisit_already_inferred: bool,
     owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None,
+    local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None,
 ) -> tuple[itir.FunCall, AccessedDomains]:
     assert isinstance(applied_fieldop, itir.FunCall)
     assert cpm.is_call_to(applied_fieldop.fun, "as_fieldop")
@@ -240,6 +242,7 @@ def _infer_as_fieldop(
             keep_existing_domains=keep_existing_domains,
             revisit_already_inferred=revisit_already_inferred,
             owned_domains=owned_domains,
+            local_domains=local_domains,
         )
         transformed_inputs.append(transformed_input)
 
@@ -407,31 +410,42 @@ def _infer_broadcast(
     return ir_misc.with_altered_arg(expr, 0, infered_expr), actual_domains
 
 
+def _replace_horizontal_ranges(
+    domain: DomainAccess,
+    ranges: Mapping[common.Dimension, domain_utils.SymbolicRange] | None,
+) -> DomainAccess:
+    if ranges is None:
+        raise ValueError(
+            "Domain inference of 'halo_exchange' requires 'owned_domains' and 'local_domains'."
+        )
+
+    def replace(dim: common.Dimension, range_: domain_utils.SymbolicRange):
+        if dim.kind != common.DimensionKind.HORIZONTAL:
+            return range_
+        if dim not in ranges:
+            raise ValueError(
+                f"No owned or local domain was provided for horizontal dimension '{dim.value}'."
+            )
+        return ranges[dim]
+
+    @tree_map
+    def mapper(d: NonTupleDomainAccess) -> NonTupleDomainAccess:
+        if isinstance(d, DomainAccessDescriptor):
+            return d
+        return domain_utils.SymbolicDomain(
+            grid_type=d.grid_type, ranges={dim: replace(dim, r) for dim, r in d.ranges.items()}
+        )
+
+    return mapper(domain)
+
+
 def _infer_halo_exchange(
     expr: itir.FunCall,
     domain: DomainAccess,
     **kwargs: Unpack[InferenceOptions],
 ) -> tuple[itir.Expr, AccessedDomains]:
-    owned_domains = kwargs["owned_domains"]
-    if owned_domains is None:
-        raise ValueError("Domain inference of 'halo_exchange' requires 'owned_domains'.")
-
-    def argument_domain(d: NonTupleDomainAccess) -> NonTupleDomainAccess:
-        if isinstance(d, DomainAccessDescriptor):
-            return d
-        ranges = {}
-        for dim, range_ in d.ranges.items():
-            if dim.kind == common.DimensionKind.HORIZONTAL:
-                if dim not in owned_domains:
-                    raise ValueError(
-                        f"No owned domain was provided for horizontal dimension '{dim.value}'."
-                    )
-                range_ = owned_domains[dim]
-            ranges[dim] = range_
-        return domain_utils.SymbolicDomain(grid_type=d.grid_type, ranges=ranges)
-
     inferred_arg, accessed_domains = infer_expr(
-        expr.args[0], gtx_utils.tree_map(argument_domain)(domain), **kwargs
+        expr.args[0], _replace_horizontal_ranges(domain, kwargs["owned_domains"]), **kwargs
     )
     return ir_misc.with_altered_arg(expr, 0, inferred_arg), accessed_domains
 
@@ -481,6 +495,7 @@ def infer_expr(
     keep_existing_domains: bool = False,
     revisit_already_inferred: bool = True,
     owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
+    local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
 ) -> tuple[_Expr_T, AccessedDomains]:
     """
     Infer the domain of all field subexpressions of `expr`.
@@ -511,6 +526,8 @@ def infer_expr(
     - owned_domains: The points owned by this rank, for every horizontal dimension. Required if
       `expr` contains a `halo_exchange`, whose argument is needed on all of them as other ranks
       may read them.
+    - local_domains: The points stored on this rank, owned or not, for every horizontal dimension.
+      Required if `expr` contains a `halo_exchange`, whose result is defined on all of them.
 
     Returns:
       A tuple containing the inferred expression with all applied `as_fieldop` (that are accessed)
@@ -566,7 +583,10 @@ def infer_expr(
         keep_existing_domains=keep_existing_domains,
         revisit_already_inferred=revisit_already_inferred,
         owned_domains=owned_domains,
+        local_domains=local_domains,
     )
+    if cpm.is_call_to(expr, "halo_exchange"):
+        domain = _replace_horizontal_ranges(domain, local_domains)
     if not keep_existing_domains or not hasattr(inferred_expr.annex, "domain"):
         inferred_expr.annex.domain = domain
 
@@ -617,6 +637,7 @@ def infer_program(
     keep_existing_domains: bool = False,
     revisit_already_inferred: bool = True,
     owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
+    local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange] | None = None,
 ) -> itir.Program:
     """
     Infer the domain of all field subexpressions inside a program.
@@ -645,6 +666,7 @@ def infer_program(
                 keep_existing_domains=keep_existing_domains,
                 revisit_already_inferred=revisit_already_inferred,
                 owned_domains=owned_domains,
+                local_domains=local_domains,
             )
             for stmt in program.body
         ],
