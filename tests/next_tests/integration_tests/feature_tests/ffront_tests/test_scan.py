@@ -735,3 +735,49 @@ def test_scan_call_tuple_carry(cartesian_case):
             np.full((isize, ksize), np.arange(1, ksize + 1, dtype=np.int32)),
         ),
     )
+
+
+@pytest.mark.uses_scan
+@pytest.mark.uses_scan_in_field_operator
+def test_scan_called_with_different_dimensions(cartesian_case):
+    @gtx.scan_operator(axis=KDim, forward=True, init=0.0)
+    def testee_scan(state: float, x: float) -> float:
+        return state + x
+
+    @gtx.field_operator
+    def testee(a: cases.IKFloatField, b: gtx.Field[[KDim], float]) -> cases.IKFloatField:
+        return testee_scan(a) + testee_scan(b)
+
+    cases.verify_with_default_data(
+        cartesian_case,
+        testee,
+        ref=lambda a, b: np.add.accumulate(a, axis=1) + np.add.accumulate(b),
+    )
+
+
+@pytest.mark.uses_scan
+@pytest.mark.uses_scan_in_field_operator
+@pytest.mark.uses_tuple_args
+@pytest.mark.uses_tuple_returns
+def test_function_called_with_inputs_and_scan_result(cartesian_case):
+    @gtx.field_operator
+    def twice(x: float) -> float:
+        return x + x
+
+    @gtx.scan_operator(axis=KDim, forward=True, init=(0.0, 0.0))
+    def testee_scan(state: tuple[float, float], x: float, y: float) -> tuple[float, float]:
+        return state[0] + twice(x), state[1] + y
+
+    @gtx.field_operator
+    def add(x: tuple[cases.IKFloatField, cases.IKFloatField]) -> cases.IKFloatField:
+        return x[0] + x[1]
+
+    @gtx.field_operator
+    def testee(a: cases.IKFloatField, b: cases.IKFloatField) -> cases.IKFloatField:
+        return add((a, b)) + add(testee_scan(a, b))
+
+    cases.verify_with_default_data(
+        cartesian_case,
+        testee,
+        ref=lambda a, b: a + b + np.add.accumulate(2.0 * a + b, axis=1),
+    )

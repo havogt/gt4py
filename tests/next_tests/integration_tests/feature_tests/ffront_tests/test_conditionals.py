@@ -412,3 +412,21 @@ def test_ternary_operator_tuple(cartesian_case, left, right):
     cases.verify(
         cartesian_case, testee, a, b, left, right, out=out, ref=((a, b) if left < right else (b, a))
     )
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_expression_only_used_if_static_flag(cartesian_case, flag: bool):
+    @field_operator
+    def testee_op(a: cases.IKFloatField, b: cases.IKFloatField, flag: bool) -> cases.IKFloatField:
+        t = a + b
+        return t * t if flag else a
+
+    @gtx.program
+    def testee(a: cases.IKFloatField, b: cases.IKFloatField, flag: bool, out: cases.IKFloatField):
+        testee_op(a, b, flag, out=out)
+
+    a, b, out = (cases.allocate(cartesian_case, testee, name)() for name in ("a", "b", "out"))
+    static_testee = testee.with_static_params("flag")
+    ref = (a.asnumpy() + b.asnumpy()) ** 2 if flag else a.asnumpy()
+
+    cases.verify(cartesian_case, static_testee, a, b, flag, out, inout=out, ref=ref)

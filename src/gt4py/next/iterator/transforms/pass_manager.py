@@ -174,6 +174,10 @@ def apply_common_transforms(
 
     ir = MergeLet().visit(ir)
     ir = inline_fundefs.inline_fundefs(ir)
+    # The type inference does not support a function that is used with different types, and the
+    # dead code elimination does not propagate static arguments into a function that is bound to a
+    # variable.
+    ir = InlineLambdas.apply(ir, opcount_preserving=True, force_inline_lambda_args=True)
     ir = NormalizeShifts().visit(ir)
 
     # TODO(tehrengruber): Many iterator test contain lifts that need to be inlined, e.g.
@@ -312,6 +316,10 @@ def apply_fieldview_transforms(
     )
 
     ir = inline_fundefs.inline_fundefs(ir)
+    # The type inference does not support a function that is used with different types, and the
+    # dead code elimination does not propagate static arguments into a function that is bound to a
+    # variable.
+    ir = InlineLambdas.apply(ir, opcount_preserving=True, force_inline_lambda_args=True)
     # required for dead-code-elimination and `prune_empty_concat_where` pass
     ir = concat_where.expand_tuple_args(ir, offset_provider_type=offset_provider_type)  # type: ignore[assignment]  # always an itir.Program
     ir = expand_tuple_maps.ExpandTupleMaps.apply(
