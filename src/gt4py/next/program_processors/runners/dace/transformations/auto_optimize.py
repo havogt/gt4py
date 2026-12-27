@@ -445,6 +445,10 @@ def gt_auto_optimize(
                 if validate_all:
                     sdfg.validate()
 
+        gtx_transformations.gt_exchange_halo_in_place(
+            sdfg, validate=False, validate_all=validate_all
+        )
+
         sdfg = _gt_auto_configure_maps_and_strides(
             sdfg=sdfg,
             gpu=gpu,

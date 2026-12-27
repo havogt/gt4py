@@ -117,10 +117,54 @@ class HaloExchange(dace.sdfg.nodes.LibraryNode):
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
         if state.scope_dict()[self] is not None:
             raise ValueError("A halo exchange must not be inside of a map.")
-        for field_dims, (in_edge, out_edge) in zip(self.dims, self.field_edges(state), strict=True):
+        owned_offsets = iter(self.owned_offsets)
+        for i, (field_dims, (in_edge, out_edge)) in enumerate(
+            zip(self.dims, self.field_edges(state), strict=True)
+        ):
             for memlet in (in_edge.data, out_edge.data):
                 if memlet.subset.dims() != len(field_dims):
                     raise ValueError(f"Expected a memlet with dimensions {field_dims}: {memlet}.")
+            if in_edge.data.data == out_edge.data.data:
+                offsets = [next(owned_offsets) for _ in field_dims]
+                expected = _in_place_input_subset(
+                    in_edge.data.src_subset, out_edge.data.dst_subset, offsets
+                )
+                if in_edge.data.src_subset != expected:
+                    raise ValueError(
+                        f"Field {i} has inconsistent subsets for an in-place exchange."
+                    )
+            else:
+                for _ in field_dims:
+                    next(owned_offsets)
+
+
+def _in_place_input_subset(
+    in_subset: dace.subsets.Range,
+    out_subset: dace.subsets.Range,
+    owned_offsets: Sequence[dace.symbolic.SymbolicType],
+) -> dace.subsets.Range:
+    """Return the owned points of the output that correspond to the old input."""
+    return dace.subsets.Range(
+        (start, start + size - 1, 1)
+        for start, size in zip(
+            (
+                out_start + offset
+                for out_start, offset in zip(out_subset.min_element(), owned_offsets, strict=True)
+            ),
+            in_subset.size(),
+            strict=True,
+        )
+    )
+
+
+def _is_in_place(
+    in_edge: dace_graph.MultiConnectorEdge,
+    out_edge: dace_graph.MultiConnectorEdge,
+    owned_offsets: Sequence[dace.symbolic.SymbolicType],
+) -> bool:
+    return in_edge.data.data == out_edge.data.data and in_edge.data.src_subset == (
+        _in_place_input_subset(in_edge.data.src_subset, out_edge.data.dst_subset, owned_offsets)
+    )
 
 
 def add_halo_exchange_function(sdfg: dace.SDFG) -> None:
@@ -192,7 +236,7 @@ def find_halo_exchanges(
 
 @dace_library.register_expansion(HaloExchange, "host_function")
 class HaloExchangeExpandHostFunction(dace_transform.ExpandTransformation):
-    """Copies the owned points and calls the function at address `HALO_EXCHANGE_FUNCTION`."""
+    """Copy owned points when needed and call the function at `HALO_EXCHANGE_FUNCTION`."""
 
     environments: Final[list[Any]] = []
 
@@ -242,26 +286,39 @@ class HaloExchangeExpandHostFunction(dace_transform.ExpandTransformation):
 
             in_subset, out_subset = in_edge.data.src_subset, out_edge.data.dst_subset
             params = [f"__halo_idx_{dim}" for dim in range(in_subset.dims())]
-            in_index = [f"{lo} + {p}" for lo, p in zip(in_subset.min_element(), params)]
-            out_index = [
-                f"{lo} + {offset} + {p}"
-                for lo, offset, p in zip(out_subset.min_element(), owned_offsets, params)
-            ]
-            map_ranges = [(p, f"0:{size}") for p, size in zip(params, in_subset.size())]
-            if out_desc.storage == dace.StorageType.GPU_Global:
-                # The last parameter becomes the first dimension of the kernel. It must be the
-                #  horizontal one, CUDA allows at most 65535 blocks in the other dimensions.
-                map_ranges.reverse()
-            copy_state.add_mapped_tasklet(
-                f"copy_owned_points_{i}",
-                map_ranges=dict(map_ranges),
-                inputs={"val_in": dace.Memlet(data=inp, subset=", ".join(in_index))},
-                code="val_out = val_in",
-                outputs={"val_out": dace.Memlet(data=out, subset=", ".join(out_index))},
-                external_edges=True,
-            )
+            field_offsets = [next(owned_offsets) for _ in params]
+            in_place = _is_in_place(in_edge, out_edge, field_offsets)
+            if not in_place:
+                in_index = [f"{lo} + {p}" for lo, p in zip(in_subset.min_element(), params)]
+                out_index = [
+                    f"{lo} + {offset} + {p}"
+                    for lo, offset, p in zip(out_subset.min_element(), field_offsets, params)
+                ]
+                map_ranges = [(p, f"0:{size}") for p, size in zip(params, in_subset.size())]
+                if out_desc.storage == dace.StorageType.GPU_Global:
+                    # The last parameter becomes the first dimension of the kernel. It must be the
+                    #  horizontal one, CUDA allows at most 65535 blocks in the other dimensions.
+                    map_ranges.reverse()
+                copy_state.add_mapped_tasklet(
+                    f"copy_owned_points_{i}",
+                    map_ranges=dict(map_ranges),
+                    inputs={"val_in": dace.Memlet(data=inp, subset=", ".join(in_index))},
+                    code="val_out = val_in",
+                    outputs={"val_out": dace.Memlet(data=out, subset=", ".join(out_index))},
+                    external_edges=True,
+                )
 
             pointer = f"field_{i}"
+            if in_place:
+                owned_input = f"owned_{i}"
+                call.add_in_connector(owned_input, dace.pointer(in_desc.dtype))
+                exchange_state.add_edge(
+                    exchange_state.add_access(inp),
+                    None,
+                    call,
+                    owned_input,
+                    dace.Memlet(data=inp, subset=copy.deepcopy(in_subset)),
+                )
             call.add_out_connector(pointer, dace.pointer(out_desc.dtype))
             exchange_state.add_edge(
                 call,

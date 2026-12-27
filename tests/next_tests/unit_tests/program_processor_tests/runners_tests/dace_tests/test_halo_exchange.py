@@ -205,6 +205,15 @@ def _exchange_nodes(sdfg: dace.SDFG) -> dict[int, tuple[HaloExchange, dace.SDFGS
     }
 
 
+def _owned_copy_maps(sdfg: dace.SDFG) -> list[dace.sdfg.nodes.Map]:
+    return [
+        node.map
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.sdfg.nodes.MapEntry)
+        and node.map.label.startswith("copy_owned_points")
+    ]
+
+
 def _compile(sdfg: dace.SDFG, build_folder) -> dace.codegen.CompiledSDFG:
     sdfg.name = f"{sdfg.name}_{uuid.uuid4().hex}"
     with gtx_wfdcommon.dace_context(device_type=core_defs.DeviceType.CPU):
@@ -606,16 +615,21 @@ def test_exchanges_are_called_from_host_code_on_gpu(name: str, auto_optimize: bo
     expr, *_ = PROGRAMS[name]
     device_type = core_defs.DeviceType.CUDA
     sdfg = _translate(expr, auto_optimize=auto_optimize, device_type=device_type)
-    num_exchanges = len(_exchange_nodes(sdfg))
+    exchanges = _exchange_nodes(sdfg)
+    num_exchanges = len(exchanges)
+    num_exchanged_fields = sum(len(node.dims) for node, _ in exchanges.values())
     with gtx_wfdcommon.dace_context(device_type=device_type):
         sdfg.expand_library_nodes()
-        copy_maps = [
-            node.map
-            for node, _ in sdfg.all_nodes_recursive()
-            if isinstance(node, dace.sdfg.nodes.MapEntry)
-            and node.map.label.startswith("copy_owned_points")
-        ]
-        assert len(copy_maps) >= num_exchanges
+        copy_maps = _owned_copy_maps(sdfg)
+        optimized_copy_maps = {
+            "two_dependent": 1,
+            "conditional": 1,
+            "around_conditional": 1,
+            "tuple": 1,
+        }
+        assert len(copy_maps) == (
+            num_exchanged_fields if not auto_optimize else optimized_copy_maps[name]
+        )
         assert all(map_.params == ["__halo_idx_1", "__halo_idx_0"] for map_ in copy_maps)
         code = sdfg.generate_code()
 
@@ -627,6 +641,22 @@ def test_exchanges_are_called_from_host_code_on_gpu(name: str, auto_optimize: bo
         calls[obj.language] += obj.clean_code.count("reinterpret_cast<Exchange>(address)(")
     assert calls.pop("cpp") == num_exchanges
     assert not any(calls.values())
+
+
+def test_exchange_chain_of_computed_fields_has_no_owned_copy() -> None:
+    expr = _to_cells(_to_edges(_add("b", "b")))
+    device_type = core_defs.DeviceType.CUDA
+    sdfg = _translate(expr, auto_optimize=True, device_type=device_type)
+    exchanges = _exchange_nodes(sdfg)
+    assert len(exchanges) == 2
+    assert all(
+        in_edge.data.data == out_edge.data.data
+        for node, state in exchanges.values()
+        for in_edge, out_edge in node.field_edges(state)
+    )
+    with gtx_wfdcommon.dace_context(device_type=device_type):
+        sdfg.expand_library_nodes()
+    assert not _owned_copy_maps(sdfg)
 
 
 def test_node_of_a_tuple() -> None:
@@ -938,6 +968,63 @@ def test_expansion_passes_layout_and_copies_owned_points(tmp_path) -> None:
     for out, inp in ((out0[2:], in0), (out1, in1)):
         np.testing.assert_array_equal(out, np.concatenate([np.zeros((1, 3)), inp, inp]))
     np.testing.assert_array_equal(out0[:2], 0)
+
+
+def _make_in_place_exchange(
+    input_subset: str = "1:5",
+) -> tuple[dace.SDFG, dace.SDFGState, HaloExchange]:
+    sdfg = dace.SDFG("in_place_expansion")
+    sdfg.add_symbol(HALO_EXCHANGE_FUNCTION, dace.int64)
+    sdfg.add_array("field", (6,), dace.float64)
+    state = sdfg.add_state()
+    node = _add_exchange(sdfg, state, 0, ["field"], ["field"], shape=(6,), owned=(6,), offset=(1,))
+    (in_edge,) = state.in_edges_by_connector(node, node.input_conn(0))
+    in_edge.data = dace.Memlet(f"field[{input_subset}]")
+    return sdfg, state, node
+
+
+def test_expansion_skips_owned_copy_for_in_place_exchange() -> None:
+    sdfg, _, _ = _make_in_place_exchange()
+    sdfg.validate()
+    sdfg.expand_library_nodes()
+
+    assert not [
+        node
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.sdfg.nodes.MapEntry)
+        and node.map.label.startswith("copy_owned_points")
+    ]
+    (call, call_state) = next(
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.sdfg.nodes.Tasklet) and node.label == "call_function"
+    )
+    (owned_edge,) = call_state.in_edges_by_connector(call, "owned_0")
+    assert str(owned_edge.data.src_subset) == "1:5"
+
+
+def test_in_place_expansion_preserves_owned_points(tmp_path) -> None:
+    sdfg, _, _ = _make_in_place_exchange()
+
+    @EXCHANGE_FUNCTION_TYPE
+    def exchange(id_, num_fields, data, itemsize, ndims, shape, strides, description):
+        (field,) = _fields_from_pointers(num_fields, data, itemsize, ndims, shape, strides)
+        values = field.view(np.float64)
+        values[0], values[-1] = 100.0, 200.0
+
+    field = np.arange(6.0)
+    _compile(sdfg, tmp_path)(
+        field=field,
+        **{HALO_EXCHANGE_FUNCTION: ctypes.cast(exchange, ctypes.c_void_p).value},
+    )
+    np.testing.assert_array_equal(field, [100.0, 1.0, 2.0, 3.0, 4.0, 200.0])
+
+
+def test_in_place_exchange_rejects_inconsistent_subsets(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    sdfg, _, _ = _make_in_place_exchange("0:4")
+    with pytest.raises(dace.sdfg.InvalidSDFGNodeError, match="inconsistent subsets"):
+        sdfg.validate()
 
 
 def test_exchange_with_unknown_levels_raises() -> None:
