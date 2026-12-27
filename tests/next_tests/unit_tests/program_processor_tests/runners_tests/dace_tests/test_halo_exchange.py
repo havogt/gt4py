@@ -608,6 +608,15 @@ def test_exchanges_are_called_from_host_code_on_gpu(name: str, auto_optimize: bo
     sdfg = _translate(expr, auto_optimize=auto_optimize, device_type=device_type)
     num_exchanges = len(_exchange_nodes(sdfg))
     with gtx_wfdcommon.dace_context(device_type=device_type):
+        sdfg.expand_library_nodes()
+        copy_maps = [
+            node.map
+            for node, _ in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.sdfg.nodes.MapEntry)
+            and node.map.label.startswith("copy_owned_points")
+        ]
+        assert len(copy_maps) >= num_exchanges
+        assert all(map_.params == ["__halo_idx_1", "__halo_idx_0"] for map_ in copy_maps)
         code = sdfg.generate_code()
 
     for node, state in sdfg.all_nodes_recursive():

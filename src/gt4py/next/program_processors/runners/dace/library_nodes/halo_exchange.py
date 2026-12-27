@@ -247,9 +247,14 @@ class HaloExchangeExpandHostFunction(dace_transform.ExpandTransformation):
                 f"{lo} + {offset} + {p}"
                 for lo, offset, p in zip(out_subset.min_element(), owned_offsets, params)
             ]
+            map_ranges = [(p, f"0:{size}") for p, size in zip(params, in_subset.size())]
+            if out_desc.storage == dace.StorageType.GPU_Global:
+                # The last parameter becomes the first dimension of the kernel. It must be the
+                #  horizontal one, CUDA allows at most 65535 blocks in the other dimensions.
+                map_ranges.reverse()
             copy_state.add_mapped_tasklet(
                 f"copy_owned_points_{i}",
-                map_ranges={p: f"0:{size}" for p, size in zip(params, in_subset.size())},
+                map_ranges=dict(map_ranges),
                 inputs={"val_in": dace.Memlet(data=inp, subset=", ".join(in_index))},
                 code="val_out = val_in",
                 outputs={"val_out": dace.Memlet(data=out, subset=", ".join(out_index))},
