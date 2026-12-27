@@ -154,6 +154,7 @@ class CompiledDaceProgram:
     external_workspace: gtx_wfdcommon.ExternalWorkspace | None = (
         None  # This attribute is set at runtime, before the first call.
     )
+    halo_exchange_function: int | None = None
 
     def __init__(
         self,

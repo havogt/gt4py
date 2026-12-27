@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import Any, ClassVar, Final, TypeAlias
 
 from gt4py.next import backend as next_backend, config
+from gt4py.next.iterator.transforms import place_halo_exchanges
 from gt4py.next.otf import artifacts, recipes, stages, workflow
 from gt4py.next.otf.compilation import cache
 from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
@@ -57,6 +58,7 @@ def make_dace_translator(
     use_metrics: bool = True,
     disable_field_origin_on_program_arguments: bool = False,
     use_max_domain_range_on_unstructured_shift: bool | None = None,
+    halo: place_halo_exchanges.HaloDescription | None = None,
 ) -> DaCeTranslator:
     """
     Build the GTIR -> SDFG translation step.
@@ -78,6 +80,7 @@ def make_dace_translator(
             as program arguments have zero-based origin, which skips the range
             start-symbols `_range_0`.
         use_max_domain_range_on_unstructured_shift: See `DaCeTranslator`.
+        halo: Description of the distributed grid, used to place halo exchanges.
 
     Returns:
         The translation step, targeting `cfg.device_type`.
@@ -138,6 +141,7 @@ def make_dace_translator(
         disable_field_origin_on_program_arguments=disable_field_origin_on_program_arguments,
         use_max_domain_range_on_unstructured_shift=use_max_domain_range_on_unstructured_shift,
         layout_mapper=cfg.layout_mapper,
+        halo=halo,
     )
 
 

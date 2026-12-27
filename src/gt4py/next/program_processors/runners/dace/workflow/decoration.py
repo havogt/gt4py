@@ -17,6 +17,7 @@ from gt4py._core import definitions as core_defs
 from gt4py.next import common as gtx_common, utils as gtx_utils
 from gt4py.next.instrumentation import metrics
 from gt4py.next.program_processors.runners.dace import sdfg_callable
+from gt4py.next.program_processors.runners.dace.library_nodes import HALO_EXCHANGE_FUNCTION
 from gt4py.next.program_processors.runners.dace.workflow import common as gtx_wfdcommon
 
 
@@ -85,6 +86,10 @@ class DaCeDecoratedProgram:
                 gtx_wfdcommon.SDFG_ARG_METRIC_LEVEL: metrics.get_current_level(),
                 gtx_wfdcommon.SDFG_ARG_METRIC_COMPUTE_TIME: self._collect_time_arg,
             }
+            if HALO_EXCHANGE_FUNCTION in self._fun.sdfg_program.sdfg.arglist():
+                if self._fun.halo_exchange_function is None:
+                    raise RuntimeError("The halo exchange function is not set.") from None
+                this_call_args[HALO_EXCHANGE_FUNCTION] = self._fun.halo_exchange_function
             self._fun.construct_arguments(**this_call_args)
 
         # Perform the call to the SDFG.
@@ -101,3 +106,6 @@ class DaCeDecoratedProgram:
         This method should be called before the first call to the program.
         """
         self._fun.external_workspace = external_workspace
+
+    def set_halo_exchange_function(self, halo_exchange_function: int | None) -> None:
+        self._fun.halo_exchange_function = halo_exchange_function

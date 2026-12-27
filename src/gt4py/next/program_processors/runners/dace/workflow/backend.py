@@ -27,12 +27,14 @@ class DaCeBackend(backend.Backend[Any]):
     """DaCe backend with support for injecting an external workspace at load time."""
 
     external_workspace: gtx_wfdcommon.ExternalWorkspace | None = None
+    halo_exchange_function: int | None = None
 
     def load_artifact(self, artifact: artifacts.CompilationArtifact) -> artifacts.ExecutableProgram:
         program = super().load_artifact(artifact)
         assert isinstance(program, gtx_wfddecoration.DaCeDecoratedProgram)
         # Inject the backend-level workspace so it is used when arguments are constructed.
         program.set_external_workspace(self.external_workspace or {})
+        program.set_halo_exchange_function(self.halo_exchange_function)
         return program
 
 
@@ -41,6 +43,7 @@ def make_dace_toolchain(
     /,
     *,
     name_postfix: str = "",
+    halo_exchange_function: int | None = None,
     translation: gtx_wfdfactory.DaCeTranslationBuilder = gtx_wfdfactory.make_dace_translator,
     bindings: gtx_wfdfactory.DaCeBindingsBuilder = gtx_wfdfactory.make_dace_bindings,
     compilation: gtx_wfdfactory.DaCeCompilationBuilder = gtx_wfdfactory.make_dace_compiler,
@@ -51,6 +54,7 @@ def make_dace_toolchain(
     Args:
         cfg: The toolchain configuration. Defaults to `DaCeConfig()`.
         name_postfix: Appended to the toolchain name, which must stay unique.
+        halo_exchange_function: Address of the host function that performs halo exchanges.
         translation: Builder of the translation step, see
             `make_dace_compile_workflow`.
         bindings: Builder of the bindings step.
@@ -70,6 +74,7 @@ def make_dace_toolchain(
         allocator=cfg.make_allocator(),
         transforms=backend.DEFAULT_TRANSFORMS,
         external_workspace=cfg.external_workspace,
+        halo_exchange_function=halo_exchange_function,
     )
 
 

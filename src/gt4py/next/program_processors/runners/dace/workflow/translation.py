@@ -512,6 +512,7 @@ class DaCeTranslator(
     use_max_domain_range_on_unstructured_shift: bool | None = None
     #: Memory layout assumed for the program arguments, see `find_constant_symbols()`.
     layout_mapper: next_allocators.FieldLayoutMapper | None = None
+    halo: place_halo_exchanges.HaloDescription | None = None
 
     def __post_init__(self) -> None:
         if self.auto_optimize_args and (
@@ -633,6 +634,7 @@ class DaCeTranslator(
         sdfg = self.generate_sdfg(
             program,
             inp.args.offset_provider,  # TODO(havogt): should be offset_provider_type once the transformation don't require run-time info
+            halo=self.halo,
         )
 
         arg_types = inp.args.args

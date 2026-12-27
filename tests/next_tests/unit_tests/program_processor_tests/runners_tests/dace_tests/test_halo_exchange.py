@@ -14,8 +14,11 @@ cells and 8 edges. Edge `i` is between the cells `i - 1` and `i`.
 """
 
 import ctypes
+import dataclasses
 import functools
 import itertools
+import json
+import pickle
 import threading
 import uuid
 from collections.abc import Callable
@@ -31,6 +34,7 @@ from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import domain_utils, ir_makers as im
 from gt4py.next.iterator.transforms import infer_domain
 from gt4py.next.iterator.transforms.place_halo_exchanges import HaloDescription
+from gt4py.next.otf import arguments, workflow
 from gt4py.next.program_processors.runners.dace import (
     library_nodes,
     lowering,
@@ -42,7 +46,11 @@ from gt4py.next.program_processors.runners.dace.library_nodes import (
     HaloExchange,
     find_halo_exchanges,
 )
-from gt4py.next.program_processors.runners.dace.workflow import common as gtx_wfdcommon
+from gt4py.next.program_processors.runners.dace.workflow import (
+    backend as dace_backend,
+    common as gtx_wfdcommon,
+    factory as dace_factory,
+)
 from gt4py.next.program_processors.runners.dace.workflow.translation import DaCeTranslator
 from gt4py.next.type_system import type_specifications as ts
 
@@ -75,7 +83,16 @@ EXCHANGE_FUNCTION_TYPE = ctypes.CFUNCTYPE(
     ctypes.POINTER(ctypes.c_int64),
     ctypes.POINTER(ctypes.c_int64),
     ctypes.POINTER(ctypes.c_int64),
+    ctypes.c_char_p,
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Availability:
+    max_chain_length: int = 1
+
+    def __call__(self, name: str | None, chain: tuple[str, ...]) -> bool:
+        return name is None and len(chain) <= self.max_chain_length
 
 
 def _global_indices(rank: int) -> np.ndarray:
@@ -108,7 +125,7 @@ def _halo(limit: int = 0) -> HaloDescription:
         ).ranges
 
     return HaloDescription(
-        is_available=lambda name, chain: name is None and len(chain) <= 1,
+        is_available=_Availability(),
         owned_domains=ranges(NUM_OWNED),
         local_domains=ranges(NUM_OWNED + 2),
         rank_dependent_params={"limit": limit},
@@ -222,9 +239,10 @@ class _SimulatedExchange:
         self._condition = threading.Condition()
 
     def function(self, rank: int):
-        def exchange(id_, num_fields, *layout) -> None:
+        def exchange(id_, num_fields, data, itemsize, ndims, shape, strides, description) -> None:
             try:
-                self._exchange(rank, id_, _fields_from_pointers(num_fields, *layout))
+                fields = _fields_from_pointers(num_fields, data, itemsize, ndims, shape, strides)
+                self._exchange(rank, id_, fields)
             except BaseException as error:
                 self.errors.append(error)
 
@@ -851,9 +869,16 @@ def test_expansion_passes_layout_and_copies_owned_points(tmp_path) -> None:
     calls = []
 
     @EXCHANGE_FUNCTION_TYPE
-    def exchange(id_, num_fields, *layout):
-        fields = _fields_from_pointers(num_fields, *layout)
-        calls.append((id_, [f.shape for f in fields], [f.strides for f in fields]))
+    def exchange(id_, num_fields, data, itemsize, ndims, shape, strides, description):
+        fields = _fields_from_pointers(num_fields, data, itemsize, ndims, shape, strides)
+        calls.append(
+            (
+                id_,
+                [f.shape for f in fields],
+                [f.strides for f in fields],
+                json.loads(description),
+            )
+        )
         for field in fields:
             field[3:] = field[1:3]
 
@@ -868,7 +893,14 @@ def test_expansion_passes_layout_and_copies_owned_points(tmp_path) -> None:
         offset=1,
         **{HALO_EXCHANGE_FUNCTION: ctypes.cast(exchange, ctypes.c_void_p).value},
     )
-    assert calls == [(5, [(5, 3), (5, 3)], [(8, 56), (12, 4)])]
+    assert calls == [
+        (
+            5,
+            [(5, 3), (5, 3)],
+            [(8, 56), (12, 4)],
+            {"extent": [["C2E"]], "dims": [["Edge", "K"], ["Edge", "K"]]},
+        )
+    ]
     for out, inp in ((out0[2:], in0), (out1, in1)):
         np.testing.assert_array_equal(out, np.concatenate([np.zeros((1, 3)), inp, inp]))
     np.testing.assert_array_equal(out0[:2], 0)
@@ -914,3 +946,109 @@ def test_program_without_exchanges_has_no_function_argument() -> None:
     sdfg = _translate(im.as_fieldop("deref")("b"))
     assert find_halo_exchanges(sdfg) == {}
     assert HALO_EXCHANGE_FUNCTION not in sdfg.arglist()
+
+
+def _compile_single_exchange_program(exchange_function: int | None):
+    toolchain = dace_backend.make_dace_toolchain(
+        dace_factory.DaCeConfig(
+            auto_optimize=False,
+            cached_translation=False,
+            use_backend_allocator_layout=False,
+        ),
+        translation=functools.partial(
+            dace_factory.make_dace_translator,
+            halo=dataclasses.replace(_halo(), rank_dependent_params={}),
+            use_metrics=False,
+        ),
+        halo_exchange_function=exchange_function,
+    )
+    program = itir.Program(
+        id="single_exchange",
+        function_definitions=[],
+        params=[im.sym("a", EDGE_FIELD), im.sym("out", CELL_FIELD)],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=_to_cells("a"),
+                domain=im.domain(UNSTRUCTURED, {Cell: (0, NUM_OWNED), K: (1, NUM_LEVELS)}),
+                target=im.ref("out"),
+            )
+        ],
+    )
+    offset_provider = _offset_provider(0)
+    compile_time_args = arguments.CompileTimeArgs(
+        args=tuple(param.type for param in program.params),
+        kwargs={},
+        offset_provider=offset_provider,
+        argument_descriptor_contexts={},
+    )
+    return toolchain.compile(program, compile_time_args), offset_provider
+
+
+def test_toolchain_injects_exchange_function_on_every_call() -> None:
+    calls = []
+    descriptions = []
+
+    @EXCHANGE_FUNCTION_TYPE
+    def exchange(id_, num_fields, data, itemsize, ndims, shape, strides, description):
+        fields = _fields_from_pointers(num_fields, data, itemsize, ndims, shape, strides)
+        assert len(fields) == 1
+        fields[0].view(np.float64)[NUM_OWNED:] = np.array([100.0, 200.0])[:, None]
+        calls.append(id_)
+        descriptions.append(json.loads(description))
+
+    address = ctypes.cast(exchange, ctypes.c_void_p).value
+    compiled, offset_provider = _compile_single_exchange_program(address)
+
+    for seed in (0, 1000):
+        a_data = np.full((NUM_OWNED + 2, NUM_LEVELS), np.nan)
+        a_data[:NUM_OWNED] = seed + np.arange(NUM_OWNED * NUM_LEVELS).reshape(NUM_OWNED, NUM_LEVELS)
+        a = constructors.as_field([Edge, K], a_data)
+        out = constructors.as_field([Cell, K], np.full((NUM_OWNED + 2, NUM_LEVELS), np.nan))
+
+        compiled(a, out=out, offset_provider=offset_provider)
+
+        next_edges = np.concatenate([a_data[1:NUM_OWNED], np.full((1, NUM_LEVELS), 100.0)])
+        expected = a_data[:NUM_OWNED] + next_edges
+        np.testing.assert_allclose(out.ndarray[:NUM_OWNED, 1:], expected[:, 1:])
+
+    assert calls == [0, 0]
+    assert descriptions == [
+        {"extent": [["C2E"]], "dims": [["Edge", "K"]]},
+        {"extent": [["C2E"]], "dims": [["Edge", "K"]]},
+    ]
+
+
+def test_toolchain_requires_exchange_function() -> None:
+    compiled, offset_provider = _compile_single_exchange_program(None)
+    a = constructors.as_field([Edge, K], np.zeros((NUM_OWNED + 2, NUM_LEVELS)))
+    out = constructors.as_field([Cell, K], np.full((NUM_OWNED + 2, NUM_LEVELS), np.nan))
+
+    with pytest.raises(RuntimeError, match="halo exchange function is not set"):
+        compiled(a, out=out, offset_provider=offset_provider)
+    assert np.isnan(out.ndarray).all()
+
+
+def _translation_cache_key(halo: HaloDescription) -> str:
+    translator = dace_factory.make_dace_translator(
+        dace_factory.DaCeConfig(cached_translation=False), halo=halo
+    )
+    cached = workflow.CachedStep.in_memory(step=translator, input_fingerprinter=lambda _: "input")
+    return cached.cache_key(None)
+
+
+def test_halo_description_is_picklable_and_part_of_translation_cache_key() -> None:
+    halo = _halo()
+    assert pickle.loads(pickle.dumps(halo)) == halo
+
+    key = _translation_cache_key(halo)
+    assert _translation_cache_key(dataclasses.replace(halo)) == key
+    assert (
+        _translation_cache_key(dataclasses.replace(halo, rank_dependent_params={"limit": 1})) != key
+    )
+    assert (
+        _translation_cache_key(
+            dataclasses.replace(halo, is_available=_Availability(max_chain_length=2))
+        )
+        != key
+    )

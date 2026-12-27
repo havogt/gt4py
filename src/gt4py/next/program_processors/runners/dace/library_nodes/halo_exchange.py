@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 from collections.abc import Sequence
 from typing import Any, Final
 
@@ -28,12 +29,14 @@ The signature of the function is::
 
     extern "C" void exchange(
         int64_t id, int64_t num_fields, void* const* data, const int64_t* itemsize,
-        const int64_t* ndims, const int64_t* shape, const int64_t* strides);
+        const int64_t* ndims, const int64_t* shape, const int64_t* strides,
+        const char* description);
 
 It must return only after the halo points of all fields are updated. `data[i]` points to the first
 point that is stored on this rank, `itemsize[i]` is the size of an element in bytes and `ndims[i]`
 the number of dimensions of field `i`. `shape` and `strides`, in number of elements, contain the
-values of the first field, then those of the second, and so on.
+values of the first field, then those of the second, and so on. `description` is a JSON object with
+the `extent` and `dims` of the exchange.
 """
 
 
@@ -274,6 +277,7 @@ class HaloExchangeExpandHostFunction(dace_transform.ExpandTransformation):
             return f"const int64_t {name}[] = {{{elements}}};"
 
         gpu_backend = dace.Config.get("compiler.cuda.backend")
+        description = json.dumps({"extent": node.extent, "dims": node.dims})
         call.code = dace_properties.CodeBlock(
             "\n".join(
                 [
@@ -284,13 +288,14 @@ class HaloExchangeExpandHostFunction(dace_transform.ExpandTransformation):
                     as_array("ndims", ndims),
                     as_array("shape", shape),
                     as_array("strides", strides),
+                    f"const char description[] = {json.dumps(description)};",
                     (
                         "using Exchange = void (*)(int64_t, int64_t, void* const*, const int64_t*,"
-                        " const int64_t*, const int64_t*, const int64_t*);"
+                        " const int64_t*, const int64_t*, const int64_t*, const char*);"
                     ),
                     (
                         f"reinterpret_cast<Exchange>(address)({node.exchange_id}, {len(pointers)},"
-                        " data, itemsize, ndims, shape, strides);"
+                        " data, itemsize, ndims, shape, strides, description);"
                     ),
                 ]
             ),
