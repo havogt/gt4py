@@ -74,10 +74,14 @@ def _populate_and_homogenize_domains(stmts: list[itir.Stmt]) -> list[itir.Stmt]:
 
     `SetAt`s have a single domain therefore the target domains have to be the same.
     We support nested tuples by flattening them and recombining them into non-nested tuples.
+
+    A halo exchange is a single message and is not split.
     """
     new_stmts: list[itir.Stmt] = []
     for stmt in stmts:
-        if isinstance(stmt, itir.SetAt):
+        if isinstance(stmt, itir.SetAt) and cpm.is_call_to(stmt.expr, "halo_exchange"):
+            new_stmts.append(stmt)
+        elif isinstance(stmt, itir.SetAt):
             assert hasattr(stmt.expr.annex, "domain")
             # ordered set for reproducibility
             domains: dict[
