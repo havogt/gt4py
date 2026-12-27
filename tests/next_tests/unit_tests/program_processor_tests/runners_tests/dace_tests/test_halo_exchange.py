@@ -180,10 +180,15 @@ def _program(expr: itir.Expr) -> itir.Program:
 
 
 def _translate(
-    expr: itir.Expr, limit: int = 0, rank: int = 0, auto_optimize: bool = True, **optimize_args
+    expr: itir.Expr,
+    limit: int = 0,
+    rank: int = 0,
+    auto_optimize: bool = True,
+    device_type: core_defs.DeviceType = core_defs.DeviceType.CPU,
+    **optimize_args,
 ) -> dace.SDFG:
     translator = DaCeTranslator(
-        device_type=core_defs.DeviceType.CPU,
+        device_type=device_type,
         auto_optimize=auto_optimize,
         auto_optimize_args=optimize_args,
         async_sdfg_call=False,
@@ -593,6 +598,26 @@ def test_run_on_simulated_ranks(name: str, auto_optimize: bool, tmp_path) -> Non
     assert ids == [expected_ids] * NUM_RANKS
     np.testing.assert_allclose(out[:, 1:], reference(a, b)[:, 1:])
     assert np.isnan(out[:, 0]).all()
+
+
+@pytest.mark.parametrize("auto_optimize", [False, True])
+@pytest.mark.parametrize("name", ["two_dependent", "conditional", "around_conditional", "tuple"])
+def test_exchanges_are_called_from_host_code_on_gpu(name: str, auto_optimize: bool) -> None:
+    expr, *_ = PROGRAMS[name]
+    device_type = core_defs.DeviceType.CUDA
+    sdfg = _translate(expr, auto_optimize=auto_optimize, device_type=device_type)
+    num_exchanges = len(_exchange_nodes(sdfg))
+    with gtx_wfdcommon.dace_context(device_type=device_type):
+        code = sdfg.generate_code()
+
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.sdfg.nodes.MapEntry) and state.entry_node(node) is None:
+            assert node.schedule == dace.ScheduleType.GPU_Device
+    calls = {obj.language: 0 for obj in code}
+    for obj in code:
+        calls[obj.language] += obj.clean_code.count("reinterpret_cast<Exchange>(address)(")
+    assert calls.pop("cpp") == num_exchanges
+    assert not any(calls.values())
 
 
 def test_node_of_a_tuple() -> None:

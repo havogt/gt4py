@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 from collections.abc import Sequence
@@ -202,7 +203,8 @@ class HaloExchangeExpandHostFunction(dace_transform.ExpandTransformation):
         exchange_state = nsdfg.add_state_after(copy_state, "exchange")
 
         nsdfg.add_symbol(HALO_EXCHANGE_FUNCTION, dace.int64)
-        nsdfg.add_scalar("function", dace.int64, transient=True)
+        # With the default storage, DaCe would place it in GPU memory if the node runs on GPU.
+        nsdfg.add_scalar("function", dace.int64, storage=dace.StorageType.Register, transient=True)
         # Free symbols are only detected in Python tasklets.
         get_function = copy_state.add_tasklet(
             "get_function", {}, {"address"}, f"address = {HALO_EXCHANGE_FUNCTION}"
@@ -261,7 +263,7 @@ class HaloExchangeExpandHostFunction(dace_transform.ExpandTransformation):
                 pointer,
                 exchange_state.add_access(out),
                 None,
-                dace.Memlet(data=out, subset=out_subset),
+                dace.Memlet(data=out, subset=copy.deepcopy(out_subset)),
             )
             pointers.append(pointer)
             itemsize.append(out_desc.dtype.bytes)

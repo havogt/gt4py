@@ -90,12 +90,29 @@ def gt_gpu_transformation(
             if isinstance(desc, dace.data.Array) and not desc.transient:
                 desc.storage = dace.dtypes.StorageType.GPU_Global
 
+    # `GPUTransformSDFG` is not applied, without an error, if there is an edge between
+    #  two code nodes, as there is between halo exchanges to define their order.
+    order_edges = [
+        (state, edge)
+        for nsdfg in sdfg.all_sdfgs_recursive()
+        for state in nsdfg.states()
+        for edge in state.edges()
+        if edge.data.is_empty()
+        and isinstance(edge.src, (dace_nodes.LibraryNode, dace_nodes.NestedSDFG))
+        and isinstance(edge.dst, (dace_nodes.LibraryNode, dace_nodes.NestedSDFG))
+    ]
+    for state, edge in order_edges:
+        state.remove_edge(edge)
+
     # Now turn it into a GPU SDFG
     sdfg.apply_gpu_transformations(
         validate=False,
         validate_all=validate_all,
         simplify=False,
     )
+
+    for state, edge in order_edges:
+        state.add_nedge(edge.src, edge.dst, dace.Memlet())
 
     # The documentation recommends to run simplify afterwards
     gtx_transformations.gt_simplify(sdfg, validate=False, validate_all=validate_all)
