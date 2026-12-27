@@ -6,15 +6,32 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import copy
+import ctypes
 import dataclasses
+from collections.abc import Sequence
 
 import dace
+import numpy as np
 import pytest
 from dace.sdfg import nodes as dace_nodes, propagation as dace_propagation
 
 from gt4py.next.program_processors.runners.dace import (
     library_nodes,
     transformations as gtx_transformations,
+)
+
+
+_EXCHANGE_FUNCTION_TYPE = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(ctypes.c_int64),
+    ctypes.POINTER(ctypes.c_int64),
+    ctypes.POINTER(ctypes.c_int64),
+    ctypes.POINTER(ctypes.c_int64),
+    ctypes.c_char_p,
 )
 
 
@@ -31,6 +48,7 @@ class _Fixture:
 
 def _make_sdfg(
     *,
+    producer_ranges: Sequence[str] = ("0:4",),
     input_subset: str = "0:4",
     input_shape: int | str = 4,
     output_shape: int | str = 6,
@@ -50,14 +68,17 @@ def _make_sdfg(
 
     state = sdfg.add_state("compute_and_exchange", is_start_block=not read_before)
     source, temporary = state.add_access("source"), state.add_access("temporary")
-    entry, map_exit = state.add_map("producer", {"i": "0:4"})
-    tasklet = state.add_tasklet("produce", {"value_in"}, {"value_out"}, "value_out = value_in")
-    state.add_memlet_path(
-        source, entry, tasklet, dst_conn="value_in", memlet=dace.Memlet("source[i]")
-    )
-    state.add_memlet_path(
-        tasklet, map_exit, temporary, src_conn="value_out", memlet=dace.Memlet("temporary[i]")
-    )
+    for i, producer_range in enumerate(producer_ranges):
+        entry, map_exit = state.add_map(f"producer_{i}", {"i": producer_range})
+        tasklet = state.add_tasklet(
+            f"produce_{i}", {"value_in"}, {"value_out"}, "value_out = value_in"
+        )
+        state.add_memlet_path(
+            source, entry, tasklet, dst_conn="value_in", memlet=dace.Memlet("source[i]")
+        )
+        state.add_memlet_path(
+            tasklet, map_exit, temporary, src_conn="value_out", memlet=dace.Memlet("temporary[i]")
+        )
 
     exchange = library_nodes.HaloExchange(
         "exchange",
@@ -128,6 +149,198 @@ def _make_sdfg(
     )
 
 
+def _make_nested_producer_sdfg() -> _Fixture:
+    sdfg = dace.SDFG("nested_producer_in_place_test")
+    sdfg.add_array("source", (4, 3), dace.float64)
+    sdfg.add_array("temporary", (4, 3), dace.float64, transient=True)
+    sdfg.add_array("exchanged", (6, 3), dace.float64, transient=True)
+    sdfg.add_array("result", (6, 3), dace.float64)
+    library_nodes.add_halo_exchange_function(sdfg)
+
+    nested_sdfg = dace.SDFG("nested_producer")
+    for name in ("input", "output"):
+        nested_sdfg.add_array(name, (4, 3), dace.float64)
+    nested_sdfg.add_symbol("i", dace.int64)
+    nested_sdfg.add_symbol("j", dace.int64)
+    nested_state = nested_sdfg.add_state()
+    tasklet = nested_state.add_tasklet(
+        "produce", {"value_in"}, {"value_out"}, "value_out = value_in"
+    )
+    nested_state.add_edge(
+        nested_state.add_access("input"),
+        None,
+        tasklet,
+        "value_in",
+        dace.Memlet("input[i, j]"),
+    )
+    nested_state.add_edge(
+        tasklet,
+        "value_out",
+        nested_state.add_access("output"),
+        None,
+        dace.Memlet("output[i, j]"),
+    )
+
+    state = sdfg.add_state("compute_and_exchange", is_start_block=True)
+    source, temporary = state.add_access("source"), state.add_access("temporary")
+    entry, map_exit = state.add_map("producer", {"i": "0:4", "j": "0:3"})
+    nested = state.add_nested_sdfg(
+        nested_sdfg,
+        {"input"},
+        {"output"},
+        symbol_mapping={"i": "i", "j": "j"},
+    )
+    state.add_memlet_path(
+        source, entry, nested, dst_conn="input", memlet=dace.Memlet("source[i, j]")
+    )
+    state.add_memlet_path(
+        nested,
+        map_exit,
+        temporary,
+        src_conn="output",
+        memlet=dace.Memlet("temporary[i, j]"),
+    )
+
+    exchange = library_nodes.HaloExchange(
+        "exchange",
+        exchange_id=0,
+        extent=[["C2E"]],
+        dims=[["Cell", "K"]],
+        owned_offsets=[(1, 0)],
+    )
+    state.add_node(exchange)
+    exchanged = state.add_access("exchanged")
+    state.add_edge(
+        temporary,
+        None,
+        exchange,
+        exchange.input_conn(0),
+        dace.Memlet("temporary[0:4, 0:3]"),
+    )
+    state.add_edge(
+        exchange,
+        exchange.output_conn(0),
+        exchanged,
+        None,
+        sdfg.make_array_memlet("exchanged"),
+    )
+    consumer_state = sdfg.add_state_after(state, "consume")
+    consumer_state.add_nedge(
+        consumer_state.add_access("exchanged"),
+        consumer_state.add_access("result"),
+        sdfg.make_array_memlet("exchanged"),
+    )
+
+    dace_propagation.propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+    return _Fixture(
+        sdfg,
+        state,
+        consumer_state,
+        exchange,
+        temporary,
+        exchanged,
+        list(state.in_edges(temporary)),
+    )
+
+
+def _make_two_field_sdfg() -> _Fixture:
+    fixture = _make_sdfg()
+    sdfg, state = fixture.sdfg, fixture.state
+    sdfg.add_array("direct_input", (4,), dace.float64)
+    sdfg.add_array("direct_exchanged", (6,), dace.float64, transient=True)
+    sdfg.add_array("direct_result", (6,), dace.float64)
+
+    exchange = fixture.exchange
+    exchange.dims.append(["Cell"])
+    exchange.owned_offsets = (1, 1)
+    exchange.add_in_connector(exchange.input_conn(1))
+    exchange.add_out_connector(exchange.output_conn(1))
+    direct_exchanged = state.add_access("direct_exchanged")
+    state.add_edge(
+        state.add_access("direct_input"),
+        None,
+        exchange,
+        exchange.input_conn(1),
+        dace.Memlet("direct_input[0:4]"),
+    )
+    state.add_edge(
+        exchange,
+        exchange.output_conn(1),
+        direct_exchanged,
+        None,
+        sdfg.make_array_memlet("direct_exchanged"),
+    )
+    fixture.consumer_state.add_nedge(
+        fixture.consumer_state.add_access("direct_exchanged"),
+        fixture.consumer_state.add_access("direct_result"),
+        sdfg.make_array_memlet("direct_exchanged"),
+    )
+
+    dace_propagation.propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+    return fixture
+
+
+def _one_dimensional_runtime_case() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    source = np.arange(1.0, 5.0)
+    arguments = {"source": source, "result": np.zeros(6)}
+    expected = {"result": np.array([101.0, *source, 201.0])}
+    return arguments, expected
+
+
+def _run_sdfg(
+    sdfg: dace.SDFG, arguments: dict[str, np.ndarray], build_folder
+) -> dict[str, np.ndarray]:
+    def exchange(id_, num_fields, data, itemsize, ndims, shape, strides, description):
+        start = 0
+        for field_index in range(num_fields):
+            field_shape = tuple(int(shape[start + dim]) for dim in range(ndims[field_index]))
+            field_strides = tuple(
+                int(strides[start + dim]) * itemsize[field_index]
+                for dim in range(ndims[field_index])
+            )
+            start += ndims[field_index]
+            size = itemsize[field_index] + sum(
+                (size - 1) * stride for size, stride in zip(field_shape, field_strides)
+            )
+            buffer = np.ctypeslib.as_array(
+                ctypes.cast(data[field_index], ctypes.POINTER(ctypes.c_uint8)), (size,)
+            )
+            values = np.lib.stride_tricks.as_strided(
+                buffer.view(np.float64), field_shape, field_strides
+            )
+            values[0, ...] = 101.0 + field_index
+            values[-1, ...] = 201.0 + field_index
+
+    function = _EXCHANGE_FUNCTION_TYPE(exchange)
+    arrays = {name: value.copy() for name, value in arguments.items()}
+    with dace.config.temporary_config():
+        dace.Config.set("default_build_folder", value=str(build_folder))
+        dace.Config.set("compiler", "build_type", value="Debug")
+        compiled = sdfg.compile()
+    compiled(
+        **arrays,
+        **{library_nodes.HALO_EXCHANGE_FUNCTION: ctypes.cast(function, ctypes.c_void_p).value},
+    )
+    return arrays
+
+
+def _assert_runtime(
+    original: dace.SDFG,
+    transformed: dace.SDFG,
+    arguments: dict[str, np.ndarray],
+    expected: dict[str, np.ndarray],
+    build_folder,
+) -> None:
+    before = _run_sdfg(original, arguments, build_folder / "before")
+    after = _run_sdfg(transformed, arguments, build_folder / "after")
+    for name, reference in expected.items():
+        np.testing.assert_array_equal(after[name], before[name])
+        np.testing.assert_array_equal(before[name], reference)
+        np.testing.assert_array_equal(after[name], reference)
+
+
 def _apply(fixture: _Fixture) -> int:
     return gtx_transformations.gt_exchange_halo_in_place(fixture.sdfg)
 
@@ -140,8 +353,10 @@ def _assert_unchanged(fixture: _Fixture) -> None:
     assert in_edge.data.data != out_edge.data.data
 
 
-def test_exchange_in_place() -> None:
+def test_exchange_in_place(tmp_path) -> None:
     fixture = _make_sdfg()
+    original = copy.deepcopy(fixture.sdfg)
+    arguments, expected = _one_dimensional_runtime_case()
     assert _apply(fixture) == 1
 
     assert "temporary" not in fixture.sdfg.arrays
@@ -153,6 +368,61 @@ def test_exchange_in_place() -> None:
     assert len(producer_edges) == len(fixture.producer_edges)
     assert all(str(edge.data.dst_subset) == "1:5" for edge in producer_edges)
     fixture.sdfg.validate()
+    _assert_runtime(original, fixture.sdfg, arguments, expected, tmp_path)
+
+
+def test_two_producers(tmp_path) -> None:
+    fixture = _make_sdfg(producer_ranges=("0:2", "2:4"))
+    original = copy.deepcopy(fixture.sdfg)
+    arguments, expected = _one_dimensional_runtime_case()
+    assert _apply(fixture) == 1
+
+    (in_edge, _) = fixture.exchange.field_edges(fixture.state)[0]
+    producer_edges = list(fixture.state.in_edges(in_edge.src))
+    assert sorted(str(edge.data.dst_subset) for edge in producer_edges) == ["1:3", "3:5"]
+    fixture.sdfg.validate()
+    _assert_runtime(original, fixture.sdfg, arguments, expected, tmp_path)
+
+
+def test_nested_producer_inside_map(tmp_path) -> None:
+    fixture = _make_nested_producer_sdfg()
+    original = copy.deepcopy(fixture.sdfg)
+    source = np.arange(1.0, 13.0).reshape(4, 3)
+    arguments = {"source": source, "result": np.zeros((6, 3))}
+    expected = {"result": np.concatenate((np.full((1, 3), 101.0), source, np.full((1, 3), 201.0)))}
+    assert _apply(fixture) == 1
+
+    (in_edge, _) = fixture.exchange.field_edges(fixture.state)[0]
+    assert str(in_edge.data.src_subset) == "1:5, 0:3"
+    nested = next(node for node in fixture.state.nodes() if isinstance(node, dace_nodes.NestedSDFG))
+    assert nested.sdfg.arrays["output"].shape == (6, 3)
+    inner_writes = [
+        edge
+        for state in nested.sdfg.states()
+        for edge in state.edges()
+        if edge.data.data == "output"
+    ]
+    assert len(inner_writes) == 1
+    assert str(inner_writes[0].data.dst_subset) == "i + 1, j"
+    fixture.sdfg.validate()
+    _assert_runtime(original, fixture.sdfg, arguments, expected, tmp_path)
+
+
+def test_two_fields_with_one_direct_input(tmp_path) -> None:
+    fixture = _make_two_field_sdfg()
+    original = copy.deepcopy(fixture.sdfg)
+    arguments, expected = _one_dimensional_runtime_case()
+    direct_input = np.arange(5.0, 9.0)
+    arguments.update({"direct_input": direct_input, "direct_result": np.zeros(6)})
+    expected["direct_result"] = np.array([102.0, *direct_input, 202.0])
+    assert _apply(fixture) == 1
+
+    field_edges = fixture.exchange.field_edges(fixture.state)
+    assert field_edges[0][0].data.data == field_edges[0][1].data.data == "exchanged"
+    assert field_edges[1][0].data.data == "direct_input"
+    assert field_edges[1][1].data.data == "direct_exchanged"
+    fixture.sdfg.validate()
+    _assert_runtime(original, fixture.sdfg, arguments, expected, tmp_path)
 
 
 def test_ordered_read_in_exchange_state() -> None:
