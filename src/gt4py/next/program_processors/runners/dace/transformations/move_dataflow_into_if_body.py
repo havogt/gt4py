@@ -60,6 +60,8 @@ class MoveDataflowIntoIfBody(dace_transformation.SingleStateTransformation):
     - For every incoming connector there must be exactly one AccessNode in the
         entire nested SDFG (might be dropped).
     - Every branch must write to every output of the nested SDFG.
+    - Data that is read by the control flow inside the nested SDFG, for example by the
+        condition of a branch, is never relocated.
     - The only dataflow allowed inside the branches is `(i) -> (o)` i.e. AccessNode
         to AccessNode connections.
 
@@ -891,8 +893,19 @@ class MoveDataflowIntoIfBody(dace_transformation.SingleStateTransformation):
         # Mapping between the connector and the inner access node.
         connector_usage_location: dict[str, tuple[dace.SDFGState, dace_nodes.AccessNode]] = {}
 
-        # This is the dataflow that can not be relocated.
-        non_relocatable_connectors: OrderedSet[str] = OrderedSet()
+        # This is the dataflow that can not be relocated. Data that is read by the control
+        #  flow, such as the conditions of the branches, is needed before any state inside
+        #  a branch runs. Such a read has no AccessNode, but there might be an AccessNode
+        #  that refers to the same data, e.g. because of a previous relocation.
+        control_flow_reads: set[str] = set()
+        for block in inner_sdfg.all_control_flow_blocks():
+            for code in block.get_meta_codeblocks():
+                control_flow_reads |= code.get_free_symbols()
+        for iedge in inner_sdfg.all_interstate_edges():
+            control_flow_reads |= iedge.data.read_symbols()
+        non_relocatable_connectors: OrderedSet[str] = OrderedSet(
+            name for name in input_names if name in control_flow_reads
+        )
 
         # Now inspect all states.
         for _, if_branch in inner_if_block.branches:

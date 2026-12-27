@@ -2410,3 +2410,86 @@ def test_if_mover_two_accessnodes_same_outer_data():
 
     inner_tlet = util.count_nodes(if_block.sdfg, dace_nodes.Tasklet, True)
     assert {t.label for t in inner_tlet} == {"tasklet_a", "tasklet_b"}
+
+
+def _make_map_with_data_read_by_control_flow() -> tuple[
+    dace.SDFG, dace.SDFGState, dace_nodes.NestedSDFG
+]:
+    """Create `d[i] = a[i] + m if m else a[i] * b[i]` with `m = c[i] > 0.5`."""
+    sdfg = dace.SDFG(util.unique_name("data_read_by_control_flow"))
+    state = sdfg.add_state(is_start_block=True)
+    for name in ["a", "b", "c", "d"]:
+        sdfg.add_array(name, shape=(40,), dtype=dace.float64, transient=False)
+    for name in ["a_out", "b_out"]:
+        sdfg.add_scalar(name, dtype=dace.float64, transient=True)
+    sdfg.add_scalar("m", dtype=dace.bool_, transient=True)
+
+    me, mx = state.add_map("comp", ndrange={"__i": "0:40"})
+    for name in ["a", "b", "c"]:
+        me.add_scope_connectors(name)
+        state.add_edge(state.add_access(name), None, me, f"IN_{name}", dace.Memlet(f"{name}[0:40]"))
+    mx.add_scope_connectors("d")
+    state.add_edge(mx, "OUT_d", state.add_access("d"), None, dace.Memlet("d[0:40]"))
+
+    m_node, a_node, b_node = (state.add_access(name) for name in ["m", "a_out", "b_out"])
+    tasklet_m = state.add_tasklet("tasklet_m", {"__in"}, {"__out"}, "__out = __in > 0.5")
+    state.add_edge(me, "OUT_c", tasklet_m, "__in", dace.Memlet("c[__i]"))
+    state.add_edge(tasklet_m, "__out", m_node, None, dace.Memlet("m[0]"))
+
+    tasklet_a = state.add_tasklet("tasklet_a", {"__in", "__m"}, {"__out"}, "__out = __in + __m")
+    state.add_edge(me, "OUT_a", tasklet_a, "__in", dace.Memlet("a[__i]"))
+    state.add_edge(m_node, None, tasklet_a, "__m", dace.Memlet("m[0]"))
+    state.add_edge(tasklet_a, "__out", a_node, None, dace.Memlet("a_out[0]"))
+
+    tasklet_b = state.add_tasklet(
+        "tasklet_b", {"__in1", "__in2"}, {"__out"}, "__out = __in1 * __in2"
+    )
+    state.add_edge(me, "OUT_a", tasklet_b, "__in1", dace.Memlet("a[__i]"))
+    state.add_edge(me, "OUT_b", tasklet_b, "__in2", dace.Memlet("b[__i]"))
+    state.add_edge(tasklet_b, "__out", b_node, None, dace.Memlet("b_out[0]"))
+
+    if_block = util.make_if_block(state=state)
+    state.add_edge(a_node, None, if_block, "__arg1", dace.Memlet("a_out[0]"))
+    state.add_edge(b_node, None, if_block, "__arg2", dace.Memlet("b_out[0]"))
+    state.add_edge(m_node, None, if_block, "__cond", dace.Memlet("m[0]"))
+    _write_if_output(state, if_block, "__output", mx, "d")
+    sdfg.validate()
+    return sdfg, state, if_block
+
+
+def test_if_mover_condition_also_used_in_branch():
+    """The computation of the condition must stay outside of the branches.
+
+    The first application moves `tasklet_a` into the true branch. Since it reads `m`,
+    which is already available as `__cond`, this creates an AccessNode for `__cond` inside
+    the branch. This must not make `__cond` relocatable. The array `a` is read in both
+    branches and thus not relocatable, otherwise the second application would be rejected
+    because there is no non relocatable connector.
+    """
+    sdfg, state, if_block = _make_map_with_data_read_by_control_flow()
+
+    _perform_test(sdfg, expected_applies=1)
+
+    assert "__cond" in if_block.in_connectors
+    assert [t.label for t in util.count_nodes(state, dace_nodes.Tasklet, True)] == ["tasklet_m"]
+    inner_tasklets = util.count_nodes(if_block.sdfg, dace_nodes.Tasklet, True)
+    assert {t.label for t in inner_tasklets} == {"tasklet_a", "tasklet_b"}
+
+
+def test_if_mover_argument_read_on_interstate_edge():
+    """Data that is read on an interstate edge inside a branch is not relocatable."""
+    _, _, if_block = _make_map_with_data_read_by_control_flow()
+    transformation = gtx_transformations.MoveDataflowIntoIfBody()
+    parent_sdfg = if_block.sdfg.parent_sdfg
+
+    relocatable, _, _ = transformation._partition_if_block(parent_sdfg, if_block)
+    assert set(relocatable) == {"__arg1", "__arg2"}
+
+    _, true_body = next(iter(if_block.sdfg.nodes())).branches[0]
+    true_body.add_state_before(
+        true_body.start_block, "read_arg1", is_start_block=True, assignments={"arg1": "__arg1"}
+    )
+
+    relocatable, non_relocatable, _ = transformation._partition_if_block(parent_sdfg, if_block)
+    assert set(relocatable) == {"__arg2"}
+    assert set(non_relocatable) == {"__arg1", "__cond"}
