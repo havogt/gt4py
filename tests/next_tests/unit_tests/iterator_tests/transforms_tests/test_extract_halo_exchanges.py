@@ -273,6 +273,27 @@ def test_tuple_read_on_different_domains_is_stored_on_all_local_points() -> None
     )
 
 
+def test_fields_with_different_dimensions_are_stored_on_their_own_domains() -> None:
+    k_dim = common.Dimension("K", kind=common.DimensionKind.VERTICAL)
+    cell_k_domain = im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, 2), k_dim: (1, 3)})
+    cell_k_field = ts.FieldType(dims=[Cell, k_dim], dtype=float64)
+    result = _extract(
+        _program(
+            im.halo_exchange(im.make_tuple("a", "b"), [("C2E",)], 0),
+            {"a": CELL_FIELD, "b": cell_k_field},
+            out_type=ts.TupleType(types=[CELL_FIELD, cell_k_field]),
+            domain=im.make_tuple(_domain().as_expr(), cell_k_domain),
+        )
+    )
+
+    stored = [
+        _domain(0, 6).as_expr(),
+        im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, 6), k_dim: (1, 3)}),
+    ]
+    assert result.body[0].domain == im.make_tuple(*stored)
+    assert [declaration.domain for declaration in result.declarations] == stored
+
+
 def test_exchange_in_concat_where_branch_becomes_unconditional() -> None:
     condition = im.domain(common.GridType.UNSTRUCTURED, {Cell: (1, itir.InfinityLiteral.POSITIVE)})
     testee = im.concat_where(condition, im.halo_exchange("a", [("C2E",)], 0), "b")

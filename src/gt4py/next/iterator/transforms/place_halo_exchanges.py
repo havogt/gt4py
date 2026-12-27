@@ -28,6 +28,7 @@ from gt4py.next.iterator.ir_utils import (
     ir_makers as im,
 )
 from gt4py.next.iterator.transforms import (
+    group_halo_exchanges,
     remap_symbols,
     symbol_ref_utils,
     trace_shifts,
@@ -455,7 +456,7 @@ class _InsertExchanges(eve.PreserveLocationVisitor, eve.NodeTranslator):
         # The domain in the annex of an exchange is the one the result is stored on, and that of a
         # reference the one it is read on, e.g. in a branch of a `concat_where`.
         _, id_ = exchange
-        name = f"__halo_exchange_{id_}"
+        name = group_halo_exchanges.exchange_name(id_)
         return im.let(name, im.halo_exchange(node, *exchange))(name)
 
 
@@ -599,7 +600,11 @@ def place_halo_exchanges(
     too, so the conditions of a `concat_where` must select the same branch there as on the rank
     that owns the point.
 
-    Each exchange is bound by a `let` and gets an id of its own, numbered in the order of the data
+    Values with the same extent that do not depend on each other are exchanged together, as a tuple,
+    see `group_halo_exchanges`. A message consists of the same fields in the same order on all
+    ranks if the placement is the same.
+
+    Each message is bound by a `let` and gets an id of its own, numbered in the order of the data
     flow. The ids are the same on all ranks if the placement is.
 
     Args:
@@ -607,7 +612,7 @@ def place_halo_exchanges(
             shifts normalized, `expand_tuple_args` and `ExpandTupleMaps` applied, and dead code
             eliminated.
         offset_provider_type: The offset provider type.
-        uids: The generator for names of extracted common subexpressions.
+        uids: The generator for names of extracted common subexpressions and renamed symbols.
         halo: Where values are available without an exchange, and what depends on the rank.
 
     Returns:
@@ -651,6 +656,7 @@ def place_halo_exchanges(
     ]
     if exchanged_inputs:
         expr = im.let(*exchanged_inputs)(expr)
+    expr = group_halo_exchanges.group_halo_exchanges(expr, uids=uids)
     program = itir.Program(
         id=program.id,
         function_definitions=program.function_definitions,

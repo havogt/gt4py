@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from gt4py._core import definitions as core_defs
-from gt4py.next import common, constructors
+from gt4py.next import common, constructors, utils
 from gt4py.next.iterator import ir as itir
 from gt4py.next.iterator.ir_utils import (
     common_pattern_matcher as cpm,
@@ -27,7 +27,8 @@ from gt4py.next.iterator.transforms import (
     unread_halo_exchanges,
 )
 from gt4py.next.iterator.transforms.place_halo_exchanges import Chain, HaloDescription
-from gt4py.next.type_system import type_specifications as ts
+from gt4py.next.iterator.type_system.inference import infer
+from gt4py.next.type_system import type_info, type_specifications as ts
 
 
 Cell = common.Dimension("Cell")
@@ -133,6 +134,17 @@ def _exchanges(program: itir.Program) -> list[itir.FunCall]:
 
 def _extent(exchange: itir.FunCall) -> list[Chain]:
     return [tuple(offset.value for offset in chain.args) for chain in exchange.args[1].args]
+
+
+def _num_fields_and_extents(program: itir.Program) -> list[tuple[int, list[Chain]]]:
+    """Return the number of fields and the extent of each exchange, in the order of the ids."""
+    program = infer(
+        program, offset_provider_type=common.offset_provider_to_type(OFFSET_PROVIDER), inplace=True
+    )
+    return [
+        (len(list(type_info.primitive_constituents(exchange.type))), _extent(exchange))
+        for exchange in sorted(_exchanges(program), key=lambda e: int(e.args[2].value))
+    ]
 
 
 def _assert_arguments_owned(program: itir.Program) -> None:
@@ -264,7 +276,8 @@ def test_exchange_statements_are_rank_independent(kind: str, extract_temporaries
     signatures = [_exchange_signatures(result) for result in results]
 
     assert signatures[0] == signatures[1]
-    assert len(signatures[0]) == (3 if kind == "inputs" else 1)
+    num_fields = 3 if kind == "inputs" else 1
+    assert _num_fields_and_extents(results[0]) == [(num_fields, [("C2E",)])]
     assert len(set(signatures[0])) == len(signatures[0])
     for result in results:
         exchange_statements = [
@@ -361,7 +374,8 @@ def test_value_only_read_by_exchanges(extract_temporaries: bool) -> None:
     )
     result = _run_driver("common", testee, _halo(), extract_temporaries)
     signatures = _exchange_signatures(result)
-    assert len(signatures) == len(set(signatures)) == 4
+    assert len(signatures) == len(set(signatures)) == 2
+    assert _num_fields_and_extents(result) == [(2, [("E2C",)]), (2, [("C2E",)])]
 
 
 @pytest.mark.parametrize("extract_temporaries", [False, True])
@@ -583,12 +597,12 @@ def _with_dynamic_vertical_shift() -> itir.Expr:
     return im.as_fieldop(stencil)(_stencil(1.0, None)("c"), "d", _region("n"), _region("m"))
 
 
-def _vertical_ranges(exchange: itir.FunCall) -> dict:
-    return {
-        dim: range_
-        for dim, range_ in exchange.annex.domain.ranges.items()
-        if dim.kind == common.DimensionKind.VERTICAL
-    }
+def _stored_domains(exchange: itir.FunCall) -> list[domain_utils.SymbolicDomain]:
+    return list(utils.flatten_nested_tuple((exchange.annex.domain,)))
+
+
+def _vertical_ranges(exchange: itir.FunCall) -> list[domain_utils.SymbolicRange]:
+    return [domain.ranges[K] for domain in _stored_domains(exchange)]
 
 
 def _assert_nothing_empty(program: itir.Program) -> None:
@@ -631,8 +645,9 @@ def _run_on_ranks(driver: str, expr: itir.Expr) -> list[itir.Program]:
         ]
         assert vertical_ranges[1:] == vertical_ranges[:-1]
         for exchange in (e for result in results for e in _exchanges(result)):
-            for dim, range_ in exchange.annex.domain.ranges.items():
-                assert dim == K or range_ == _local_domains()[dim]
+            for domain in _stored_domains(exchange):
+                for dim, range_ in domain.ranges.items():
+                    assert dim == K or range_ == _local_domains()[dim]
     return results
 
 
@@ -651,7 +666,7 @@ def test_coinciding_sizes_do_not_merge_exchanges(
     driver: str, make_expr: Callable[[], itir.Expr]
 ) -> None:
     for result in _run_on_ranks(driver, make_expr()):
-        assert list(_exchanges_by_id(result).values()).count([("C2E",)]) == 2
+        assert _num_fields_and_extents(result).count((2, [("C2E",)])) == 1
 
 
 def test_coinciding_literals_merge_exchanges() -> None:
@@ -710,7 +725,7 @@ def test_value_only_read_in_a_region_is_not_computed_where_the_region_is_empty()
 def test_vertical_range_of_exchange_in_empty_region() -> None:
     results = _run_on_ranks("fieldview", _exchange_in_region(im.less(im.axis_literal(K), 3)))
     for result in results:
-        ranges = [_vertical_ranges(exchange)[K] for exchange in _exchanges(result)]
+        ranges = [r for exchange in _exchanges(result) for r in _vertical_ranges(exchange)]
         assert domain_utils.SymbolicRange(im.ensure_expr(1), im.ensure_expr(3)) in ranges
 
 
@@ -921,3 +936,106 @@ def test_fault_when_removing_exchanges_without_levels_raises(
             _sized_program(_exchange_in_region() if fault != "removes_none" else region),
             _rank_halo(**RANKS[0]),
         )
+
+
+def _message_layouts(program: itir.Program) -> list[tuple]:
+    """Return id, extent and the dimensions, type and levels of the fields of each message."""
+    program = infer(
+        program, offset_provider_type=common.offset_provider_to_type(OFFSET_PROVIDER), inplace=True
+    )
+    return [
+        (
+            exchange.args[2],
+            _extent(exchange),
+            list(type_info.primitive_constituents(exchange.type)),
+            _vertical_ranges(exchange),
+        )
+        for exchange in _exchanges(program)
+    ]
+
+
+def _levels(start: int, stop: int, inside: itir.Expr | str, outside: itir.Expr | str) -> itir.Expr:
+    condition = im.domain(common.GridType.UNSTRUCTURED, {K: (start, stop)})
+    return im.concat_where(condition, inside, outside)
+
+
+def _group_with_types_and_levels() -> itir.Expr:
+    """Exchange `c`, then four values computed from it, two of them read only in a region."""
+
+    def on_edges(constant: float) -> itir.Expr:
+        return _stencil(constant, "E2C")("c")
+
+    integers = im.as_fieldop(im.lambda_("x")(im.cast_(im.deref("x"), int32)))(
+        _up_to_edge("n", on_edges(1.0), on_edges(2.0))
+    )
+    sum_of_edges = im.as_fieldop(
+        im.lambda_("x")(im.cast_(im.deref(im.shift("C2E", 0)("x")), float64))
+    )
+    in_region = im.concat_where(
+        im.less(im.axis_literal(Cell), "n"),
+        _stencil(5.0, "C2E")(on_edges(6.0)),
+        _levels(2, 5, _stencil(7.0, "C2E")(on_edges(8.0)), "c"),
+    )
+    return _stencil(9.0, None, None, None)(
+        sum_of_edges(integers), _levels(3, 4, _stencil(2.0, "C2E")(on_edges(3.0)), "c"), in_region
+    )
+
+
+def test_fields_of_a_message_do_not_depend_on_the_rank() -> None:
+    results = _run_on_ranks("fieldview", _group_with_types_and_levels())
+    layouts = [_message_layouts(result) for result in results]
+    assert layouts[1:] == layouts[:-1]
+    _, extent, types, ranges = min(layouts[0], key=lambda layout: layout[1])
+    assert extent == [("C2E",)]
+    assert [type_.dtype for type_ in types] == [int32, float64, float64, float64]
+    assert [(int(r.start.value), int(r.stop.value)) for r in ranges] == [
+        (1, 8),
+        (3, 4),
+        (1, 8),
+        (2, 5),
+    ]
+
+
+def test_placement_is_the_same_for_all_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    placed = []
+    substitute = place_halo_exchanges.substitute_rank_dependent_params
+
+    def spy(program: itir.Program, halo: HaloDescription) -> itir.Program:
+        placed.append(program)
+        return substitute(program, halo)
+
+    monkeypatch.setattr(place_halo_exchanges, "substitute_rank_dependent_params", spy)
+    _run_on_ranks("fieldview", _group_with_types_and_levels())
+    grouped = [program for program in placed if _exchanges(program)]
+    assert len(grouped) == len(RANKS)
+    assert grouped[1:] == grouped[:-1]
+
+
+@pytest.mark.parametrize("extract_temporaries", [False, True])
+def test_fields_of_a_message_are_stored_on_their_own_levels(extract_temporaries: bool) -> None:
+    program = _sized_program(_group_with_types_and_levels())
+    result = _run_driver("common", program, _rank_halo(**RANKS[0]), extract_temporaries)
+    (_, stmt) = [s for s in result.body if cpm.is_call_to(s.expr, "halo_exchange")]
+    domains = [domain_utils.SymbolicDomain.from_expr(domain) for domain in stmt.domain.args]
+    assert [(int(d.ranges[K].start.value), int(d.ranges[K].stop.value)) for d in domains] == [
+        (1, 8),
+        (3, 4),
+        (1, 8),
+        (2, 5),
+    ]
+    declared = {str(tmp.id): tmp for tmp in result.declarations}
+    for domain, target in zip(stmt.domain.args, stmt.target.args, strict=True):
+        assert declared[target.id].domain == domain
+
+
+@pytest.mark.parametrize("driver", ["common", "fieldview"])
+def test_two_levels_of_two_exchanges_give_two_messages(driver: str) -> None:
+    def fields_on_edges(constant: float, *args: itir.Expr | str) -> itir.Expr:
+        return im.let(
+            ("v", _stencil(constant, *["E2C"] * len(args))(*args)),
+            ("w", _stencil(constant + 1.0, *["E2C"] * len(args))(*args)),
+        )(_stencil(constant + 2.0, "C2E", "C2E")("v", "w"))
+
+    expr = fields_on_edges(4.0, _stencil(3.0, None)(fields_on_edges(1.0, "c")))
+    for result in _run_on_ranks(driver, expr):
+        assert _num_fields_and_extents(result) == [(1, [("E2C",)]), (2, [("C2E",)])] * 2

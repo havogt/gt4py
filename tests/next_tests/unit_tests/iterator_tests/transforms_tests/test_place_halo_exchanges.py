@@ -14,6 +14,7 @@ import os
 import random
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from typing import TypeAlias
 
@@ -28,6 +29,7 @@ from gt4py.next.iterator.transforms import (
     concat_where,
     dead_code_elimination,
     expand_tuple_maps,
+    group_halo_exchanges,
     inline_fundefs,
     inline_lifts,
     trace_shifts,
@@ -41,6 +43,7 @@ from gt4py.next.iterator.transforms.place_halo_exchanges import (
     IsAvailable,
     place_halo_exchanges,
 )
+from gt4py.next.iterator.type_system import inference as type_inference
 from gt4py.next.type_system import type_info, type_specifications as ts
 
 
@@ -333,6 +336,17 @@ def _violations(program: itir.Program, is_available: IsAvailable) -> list[_Viola
     return violations
 
 
+def _ids_in_order_of_evaluation(expr: itir.Expr) -> list[int]:
+    if not isinstance(expr, itir.FunCall):
+        return []
+    ids = [id_ for arg in expr.args for id_ in _ids_in_order_of_evaluation(arg)]
+    if cpm.is_let(expr):
+        ids += _ids_in_order_of_evaluation(expr.fun.expr)
+    if cpm.is_call_to(expr, "halo_exchange"):
+        ids.append(int(expr.args[2].value))
+    return ids
+
+
 @dataclasses.dataclass
 class _ReplaceExchange(eve.NodeTranslator):
     index: int
@@ -351,7 +365,35 @@ class _ReplaceExchange(eve.NodeTranslator):
         )
 
 
+class _SplitMessages(eve.NodeTranslator):
+    """Exchange each value by itself, only values that are exchanged together are in a `make_tuple`."""
+
+    def visit_FunCall(self, node: itir.FunCall) -> itir.FunCall:
+        node = self.generic_visit(node)
+        if cpm.is_call_to(node, "halo_exchange") and cpm.is_call_to(node.args[0], "make_tuple"):
+            return im.make_tuple(
+                *(im.call("halo_exchange")(value, *node.args[1:]) for value in node.args[0].args)
+            )
+        return node
+
+
+def _split_messages(program: itir.Program) -> itir.Program:
+    return type_inference.infer(
+        _SplitMessages().visit(program), offset_provider_type=OFFSET_PROVIDER_TYPE
+    )
+
+
+def _num_values(exchange: itir.FunCall) -> int:
+    arg = exchange.args[0]
+    return len(arg.args) if cpm.is_call_to(arg, "make_tuple") else 1
+
+
 def _assert_valid_and_minimal(program: itir.Program, is_available: IsAvailable) -> None:
+    assert _violations(program, is_available) == []
+    assert _ids_in_order_of_evaluation(program.body[0].expr) == list(
+        range(len(_exchanges(program)))
+    )
+    program = _split_messages(program)
     assert _violations(program, is_available) == []
     for i, exchange in enumerate(_exchanges(program)):
         assert _violations(_ReplaceExchange(i, None).visit(program), is_available)
@@ -527,12 +569,182 @@ def test_input_is_exchanged() -> None:
         {"t": ts.TupleType(types=[EDGE_FIELD, EDGE_FIELD]), "b": CELL_FIELD},
         (Cell,),
     )
-    assert len(_exchanges(_place(testee, _up_to(1, t=0)))) == 2
+    (exchange,) = _exchanges(_place(testee, _up_to(1, t=0)))
+    assert exchange.args[0] == im.make_tuple(im.tuple_get(0, "t"), im.tuple_get(1, "t"))
 
     testee = _program(_stencil(1.0, "C2E")("a"), {"a": EDGE_FIELD}, (Cell,))
     (exchange,) = _exchanges(_place(testee, _up_to(1, a=0)))
     assert exchange.args[0] == im.ref("a")
     assert _extent(exchange) == [("C2E",)]
+
+
+def _canonical(constant: float, *steps: str | None) -> Callable[..., itir.FunCall]:
+    """The stencil given by `_stencil` with the names of the parameters it has in the result."""
+    args = [f"__stencil_arg{i}" for i in range(len(steps))]
+    reads = [im.deref(a if s is None else im.shift(s, 0)(a)) for a, s in zip(args, steps)]
+    result = im.plus(reads[0], constant)
+    for read in reads[1:]:
+        result = im.plus(result, read)
+    return im.as_fieldop(im.lambda_(*args)(result))
+
+
+def _message(id_: int, chain: Chain, *values: itir.Expr | str) -> tuple[str, itir.Expr]:
+    return f"__halo_exchange_{id_}", im.halo_exchange(im.make_tuple(*values), [chain], id_)
+
+
+def _element(id_: int, index: int) -> itir.Expr:
+    return im.tuple_get(index, f"__halo_exchange_{id_}")
+
+
+def test_independent_values_are_exchanged_together() -> None:
+    testee = _program(
+        _stencil(3.0, "C2E", "C2E")(_stencil(1.0, "E2C")("b"), _stencil(2.0, "E2C")("b")),
+        {"b": CELL_FIELD},
+        (Cell,),
+    )
+    result = _place(testee, _up_to(1))
+    assert result.body[0].expr == im.let(
+        *_message(0, ("C2E",), _canonical(1.0, "E2C")("b"), _canonical(2.0, "E2C")("b"))
+    )(_canonical(3.0, "C2E", "C2E")(_element(0, 0), _element(0, 1)))
+
+
+def test_exchanges_of_two_levels_give_two_messages() -> None:
+    vertices = [_stencil(float(i), "V2E")("a") for i in (1, 2)]
+    testee = _program(
+        im.let(("u", vertices[0]), ("v", vertices[1]))(
+            im.let("w", _stencil(3.0, "E2V", "E2V")("u", "v"))(
+                im.let("x", _stencil(4.0, "V2E", None)("w", "u"))(
+                    im.let("y", _stencil(5.0, "V2E", None)("w", "v"))(
+                        _stencil(6.0, "C2V", "C2V")("x", "y")
+                    )
+                )
+            )
+        ),
+        {"a": EDGE_FIELD},
+        (Cell,),
+    )
+    result = _place(testee, lambda _, chain: len(chain) <= 1 or chain == ("V2E", "E2V"))
+    first = _message(0, ("V2E", "E2V"), *(_canonical(float(i), "V2E")("a") for i in (1, 2)))
+    second = _message(
+        1,
+        ("C2V",),
+        *(
+            _canonical(constant, "V2E", None)("w", _element(0, i))
+            for i, constant in enumerate((4.0, 5.0))
+        ),
+    )
+    w = _canonical(3.0, "E2V", "E2V")(_element(0, 0), _element(0, 1))
+    assert result.body[0].expr == im.let(*first)(
+        im.let("w", w)(
+            im.let(*second)(_canonical(6.0, "C2V", "C2V")(_element(1, 0), _element(1, 1)))
+        )
+    )
+
+
+def _dependent() -> itir.Expr:
+    return _stencil(3.0, "C2E")(_stencil(2.0, "E2C")(_stencil(1.0, "C2E")("a")))
+
+
+def _different_extents() -> itir.Expr:
+    return im.let("v", _stencil(1.0, "E2C")("b"))(
+        _stencil(2.0, "C2E", "C2E2C")("v", _stencil(3.0, "C2E")("a"))
+    )
+
+
+def _different_dimensions() -> itir.Expr:
+    return _stencil(3.0, "C2E", "C2V")(_stencil(1.0, "E2C")("b"), _stencil(2.0, "V2E")("a"))
+
+
+def _in_branches() -> itir.Expr:
+    return im.if_(
+        "flag",
+        _stencil(3.0, "C2E", "C2E")(_stencil(1.0, "E2C")("b"), _stencil(2.0, "E2C")("b")),
+        _stencil(4.0, "C2E")(_stencil(5.0, "E2C")("b")),
+    )
+
+
+@pytest.mark.parametrize(
+    ("make_expr", "num_exchanges"),
+    [(_dependent, 2), (_different_extents, 2), (_different_dimensions, 2), (_in_branches, 3)],
+)
+def test_not_exchanged_together(
+    make_expr: Callable[[], itir.Expr], num_exchanges: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    params = {
+        "flag": ts.ScalarType(kind=ts.ScalarKind.BOOL),
+        "a": EDGE_FIELD,
+        "b": CELL_FIELD,
+    }
+    testee = _program(make_expr(), params, (Cell,))
+    result = _place(testee, _up_to(1))
+    assert [_num_values(exchange) for exchange in _exchanges(result)] == [1] * num_exchanges
+
+    monkeypatch.setattr(group_halo_exchanges, "group_halo_exchanges", lambda expr, uids: expr)
+    assert _place(testee, _up_to(1)) == result
+
+
+def test_exchanges_in_a_branch_next_to_a_message() -> None:
+    conditional = im.if_("flag", _stencil(1.0, "C2E")(_stencil(2.0, "E2C")("b")), "b")
+    testee = _program(
+        _stencil(3.0, "C2E", "C2E")(
+            _stencil(4.0, "E2C")("b"), _stencil(5.0, None)(_stencil(6.0, "E2C")(conditional))
+        ),
+        {"flag": ts.ScalarType(kind=ts.ScalarKind.BOOL), "b": CELL_FIELD},
+        (Cell,),
+    )
+    exchanges = _exchanges(_place(testee, _up_to(1)))
+    # the exchanges in the branch are evaluated before, as an argument of the message needs them
+    assert [(e.args[2].value, _num_values(e)) for e in exchanges] == [("2", 2), ("1", 1), ("0", 1)]
+
+
+def test_inputs_and_computed_values_are_exchanged_together() -> None:
+    testee = _program(
+        _stencil(1.0, "C2E", "C2E", "C2E", None)(
+            _stencil(2.0, "E2C")("b"), im.tuple_get(1, "t"), "a", im.tuple_get(0, "t")
+        ),
+        {"a": EDGE_FIELD, "b": CELL_FIELD, "t": ts.TupleType(types=[CELL_FIELD, EDGE_FIELD])},
+        (Cell,),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1, a=0, t=0)))
+    assert exchange.args[0] == im.make_tuple("a", im.tuple_get(1, "t"), _canonical(2.0, "E2C")("b"))
+
+
+def test_tuple_value_and_field_are_exchanged_together() -> None:
+    testee = _program(
+        im.let("t", _stencil(1.0, "E2C", num_results=2)("b"))(
+            _stencil(2.0, "C2E", "C2E", "C2E")(
+                im.tuple_get(0, "t"), im.tuple_get(1, "t"), _stencil(3.0, "E2C")("b")
+            )
+        ),
+        {"b": CELL_FIELD},
+        (Cell,),
+    )
+    (exchange,) = _exchanges(_place(testee, _up_to(1)))
+    assert exchange.type == ts.TupleType(
+        types=[ts.TupleType(types=[EDGE_FIELD, EDGE_FIELD]), EDGE_FIELD]
+    )
+
+
+def test_value_in_a_branch_of_concat_where_is_exchanged_together_with_others() -> None:
+    condition = im.domain(common.GridType.UNSTRUCTURED, {K: (0, 1)})
+    edge_k_field = ts.FieldType(dims=[Edge, K], dtype=float64)
+    testee = _program(
+        im.concat_where(
+            condition,
+            im.let("v", _stencil(1.0, "E2C")("b"))(_stencil(2.0, "C2E")("v")),
+            _stencil(3.0, "C2E")("a"),
+        ),
+        {"a": edge_k_field, "b": CELL_K_FIELD},
+        (Cell, K),
+    )
+    result = _place(testee, _up_to(1, a=0))
+    assert result.body[0].expr == im.let(*_message(0, ("C2E",), "a", _canonical(1.0, "E2C")("b")))(
+        im.concat_where(
+            condition,
+            _canonical(2.0, "C2E")(_element(0, 1)),
+            _canonical(3.0, "C2E")(_element(0, 0)),
+        )
+    )
 
 
 def test_infeasible() -> None:
@@ -609,11 +821,17 @@ class _RandomCase:
     reads: list[list[tuple[int, int, str | None]]] = dataclasses.field(default_factory=list)
     num_inputs: int = 2
     num_computed: int = 6
+    num_outputs: int = 2
+    #: Number of consecutive values on the same dimension, `None` for random dimensions.
+    layer_width: int | None = None
 
     def __post_init__(self) -> None:
         rng = random.Random(self.seed)
         for i in range(self.num_inputs + self.num_computed):
-            dim = rng.choice([Cell, Edge, Vertex])
+            if self.layer_width is None:
+                dim = rng.choice([Cell, Edge, Vertex])
+            else:
+                dim = [Edge, Vertex][i // self.layer_width % 2]
             reads = []
             if i >= self.num_inputs and rng.random() >= 0.2:
                 for _ in range(rng.choice([1, 2, 2, 3])):
@@ -628,7 +846,7 @@ class _RandomCase:
             self.num_fields.append(1 if i < self.num_inputs else rng.choice([1, 1, 1, 2]))
             self.reads.append(reads)
         last = len(self.dims) - 1
-        self.outputs = [last, last - 1]
+        self.outputs = [last - i for i in range(self.num_outputs)]
 
     def is_available(self, name: str | None, chain: Chain) -> bool:
         def answer(key: str | None, likelihood: float) -> bool:
@@ -666,6 +884,23 @@ class _RandomCase:
         ]
         return min(costs, default=None)
 
+    def message_sizes(self, exchanges: list[itir.FunCall]) -> list[int]:
+        """Count the exchanges with the same extent and number of exchanges they depend on."""
+        extents = {}
+        for exchange in exchanges:
+            value = exchange.args[0]
+            if isinstance(value, itir.SymRef):
+                index = int(value.id.removeprefix("v"))
+            else:  # the first constant in a stencil is the index of the value
+                literals = value.fun.args[0].pre_walk_values().if_isinstance(itir.Literal)
+                index = min(int(float(li.value)) for li in literals if int(float(li.value)) > 1)
+            extents[index] = tuple(_extent(exchange))
+        levels = []
+        for i, reads in enumerate(self.reads):
+            levels.append(max((levels[s] + (s in extents) for s, _, _ in reads), default=0))
+        messages = Counter((levels[index], extent) for index, extent in extents.items())
+        return sorted(messages.values())
+
     def _cost(self, exchanged: set[int]) -> tuple[int, int, int] | None:
         needed: list[set[Chain]] = [set() for _ in self.dims]
         for output in self.outputs:
@@ -696,10 +931,27 @@ def test_optimal_on_random_graphs(seed: int) -> None:
         with pytest.raises(InfeasibleHaloExchangeError):
             _place(case.program(), case.is_available)
         return
-    exchanges = _exchanges(_place(case.program(), case.is_available))
+    placed = _place(case.program(), case.is_available)
+    exchanges = _exchanges(_split_messages(placed))
     extents = [chain for exchange in exchanges for chain in _extent(exchange)]
     num_fields = sum(len(list(type_info.primitive_constituents(e.type))) for e in exchanges)
     assert (num_fields, sum(map(len, extents)), len(extents)) == expected
+    assert sorted(map(_num_values, _exchanges(placed))) == case.message_sizes(exchanges)
+
+
+def _case_with_messages(seed: int) -> _RandomCase:
+    """A random graph with many values that can be exchanged together."""
+    case = _RandomCase(seed, num_inputs=3, num_computed=9, num_outputs=3, layer_width=3)
+    case.is_available = _up_to(1)
+    return case
+
+
+@pytest.mark.parametrize("seed", range(NUM_RANDOM_GRAPHS))
+def test_messages_of_random_graphs(seed: int) -> None:
+    case = _case_with_messages(seed)
+    placed = _place(case.program(), case.is_available)
+    exchanges = _exchanges(_split_messages(placed))
+    assert sorted(map(_num_values, _exchanges(placed))) == case.message_sizes(exchanges)
 
 
 def test_random_graphs_are_not_trivial() -> None:
@@ -708,6 +960,11 @@ def test_random_graphs_are_not_trivial() -> None:
     assert costs.count(None) >= 3
     assert all(num_fields.count(n) >= 3 for n in (0, 1, 2))
     assert max(num_fields) >= 3
+    sizes = [
+        sorted(map(_num_values, _exchanges(_place(case.program(), case.is_available))))
+        for case in map(_case_with_messages, range(NUM_RANDOM_GRAPHS // 2))
+    ]
+    assert sum(len(s) > 1 and max(s) > 1 for s in sizes) >= 3
 
 
 def test_deterministic() -> None:
@@ -730,3 +987,5 @@ if __name__ == "__main__":
         case = _RandomCase(seed)
         if case.brute_force_cost() is not None:
             print(_place_unchecked(case.program(), case.is_available))
+        case = _case_with_messages(seed)
+        print(_place_unchecked(case.program(), case.is_available))

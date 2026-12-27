@@ -47,8 +47,8 @@ def _is_storable(type_: ts.TypeSpec) -> bool:
     )
 
 
-def _read_domains(expr: itir.Expr) -> list[domain_utils.SymbolicDomain]:
-    accesses = next_utils.flatten_nested_tuple((expr.annex.domain,))
+def _read_domains(domain: infer_domain.DomainAccess) -> list[domain_utils.SymbolicDomain]:
+    accesses = next_utils.flatten_nested_tuple((domain,))
     if infer_domain.DomainAccessDescriptor.UNKNOWN in accesses:
         raise NotImplementedError(
             "Cannot extract a halo exchange with an unknown domain caused by a dynamic offset."
@@ -61,12 +61,44 @@ def _read_domains(expr: itir.Expr) -> list[domain_utils.SymbolicDomain]:
     )
 
 
+def _stored_domain(
+    value: itir.Expr,
+    domain: infer_domain.DomainAccess,
+    domain_if_never_read: domain_utils.SymbolicDomain | None = None,
+) -> infer_domain.DomainAccess:
+    """
+    Return where to store the result of exchanging `value` that is read on `domain`.
+
+    The elements of a `make_tuple` have a domain each, unless all are equal. A tuple computed as a
+    whole has a single one.
+    """
+    read_domains = _read_domains(domain)
+    if cpm.is_call_to(value, "make_tuple"):
+        assert isinstance(domain, tuple)
+        elements = tuple(
+            _stored_domain(v, d, domain_if_never_read or read_domains[0])
+            for v, d in zip(value.args, domain, strict=True)
+        )
+        return elements[0] if all(element == elements[0] for element in elements) else elements
+    if not read_domains:
+        assert domain_if_never_read is not None
+        return domain_if_never_read
+    return domain_utils.domain_union(*read_domains)
+
+
+def _domain_expr(domain: infer_domain.DomainAccess) -> itir.Expr:
+    if isinstance(domain, tuple):
+        return im.make_tuple(*(_domain_expr(element) for element in domain))
+    assert isinstance(domain, domain_utils.SymbolicDomain)
+    return domain.as_expr()
+
+
 def _value_domain(value: itir.Expr) -> domain_utils.SymbolicDomain:
     if cpm.is_applied_as_fieldop(value):
         assert isinstance(value.fun, itir.FunCall)
         if len(value.fun.args) == 2:
             return domain_utils.SymbolicDomain.from_expr(value.fun.args[1])
-    domains = _read_domains(value)
+    domains = _read_domains(value.annex.domain)
     if len(domains) != 1:
         raise NotImplementedError(
             "Cannot store a tuple needed by a halo exchange whose elements have different domains."
@@ -83,24 +115,28 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
     statements: list[itir.SetAt] = dataclasses.field(default_factory=list)
 
     def _store(
-        self, expr: itir.Expr, type_: ts.TypeSpec, domain: domain_utils.SymbolicDomain
+        self, expr: itir.Expr, type_: ts.TypeSpec, domain: infer_domain.DomainAccess
     ) -> itir.Expr:
         """Add a statement that writes `expr` to new temporaries and return these."""
 
-        def declare(leaf: ts.TypeSpec) -> itir.Expr:
+        def declare(type_: ts.TypeSpec, domain: infer_domain.DomainAccess) -> itir.Expr:
+            if isinstance(type_, ts.TupleType):
+                domains = domain if isinstance(domain, tuple) else (domain,) * len(type_.types)
+                result = im.make_tuple(
+                    *(declare(t, d) for t, d in zip(type_.types, domains, strict=True))
+                )
+                result.type = type_
+                return result
             name = next(self.uids["__tmp"])
             self.declarations.append(
                 itir.Temporary(
-                    id=name, domain=domain.as_expr(), dtype=type_info.extract_dtype(leaf)
+                    id=name, domain=_domain_expr(domain), dtype=type_info.extract_dtype(type_)
                 )
             )
-            return im.ref(name, leaf, annex={"domain": domain})
+            return im.ref(name, type_, annex={"domain": domain})
 
-        target: itir.Expr = type_info.tree_map_type(
-            declare, result_collection_constructor=lambda _, elements: im.make_tuple(*elements)
-        )(type_)
-        target.type = type_
-        self.statements.append(itir.SetAt(expr=expr, domain=domain.as_expr(), target=target))
+        target = declare(type_, domain)
+        self.statements.append(itir.SetAt(expr=expr, domain=_domain_expr(domain), target=target))
         return target
 
     def _store_value(self, value: itir.Expr, scope: dict[str, _Binding]) -> itir.Expr:
@@ -112,7 +148,7 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
             result.type = value.type
             result.annex.domain = value.annex.domain
             return result
-        if not _is_storable(value.type) or not _read_domains(value):
+        if not _is_storable(value.type) or not _read_domains(value.annex.domain):
             return value
         return self._store(self._close(value, scope), value.type, _value_domain(value))
 
@@ -172,10 +208,8 @@ class _ExtractExpressions(eve.PreserveLocationVisitor, eve.NodeTranslator):
             return node
 
         assert isinstance(type_, ts.TypeSpec)
-        domains = _read_domains(node)
-        assert domains
+        domain = _stored_domain(node.args[0], node.annex.domain)
         exchange = im.call("halo_exchange")(self._close(node.args[0], scope), *node.args[1:])
-        domain = domain_utils.domain_union(*domains)
         exchange.annex.domain = domain
         return self._store(exchange, type_, domain)
 
@@ -195,7 +229,8 @@ def extract_halo_exchanges(
                                                  out ← f(__tmp_0)
 
     The statements are in the order of the exchanges in the expression, which does not depend on
-    any domain. An exchange in a branch becomes unconditional.
+    any domain. An exchange in a branch becomes unconditional. If a `make_tuple` is exchanged, each
+    of its elements is stored on its own domain.
 
     A computed field bound by a `let` that an exchange needs is stored in a temporary on its
     inferred domain, and read from there everywhere::
