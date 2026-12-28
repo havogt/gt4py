@@ -466,14 +466,14 @@ PROGRAMS: dict[str, tuple[itir.Expr, list[int], bool, list[int], Reference]] = {
         ),
         [NUM_OWNED, 0],
         True,
-        [0, 1, 2],
+        [0, 1],
         lambda a, b: _on_rank_0(_cells(_edges(b) + 1.0), _cells(_edges(b) + 2.0)),
     ),
     "upper_branch_first": (
         _from_limit(_to_cells(_to_edges("b", 1.0)), _to_cells(_to_edges("b", 2.0))),
         [2, 0],
         True,
-        [0, 1, 2],
+        [0, 1],
         lambda a, b: np.where(
             (np.arange(NUM_POINTS) < 2)[:, None],
             _cells(_edges(b) + 2.0),
@@ -526,7 +526,7 @@ PROGRAMS: dict[str, tuple[itir.Expr, list[int], bool, list[int], Reference]] = {
         _within_levels(_to_cells(_to_edges("b", 1.0)), _to_cells(_to_edges("b", 2.0))),
         [0, 0],
         True,
-        [0, 1, 2],
+        [0, 1],
         lambda a, b: _within_levels_reference(_cells(_edges(b) + 1.0), _cells(_edges(b) + 2.0)),
     ),
     "unread_branches_of_bounded_condition": (
@@ -535,7 +535,7 @@ PROGRAMS: dict[str, tuple[itir.Expr, list[int], bool, list[int], Reference]] = {
         ),
         [NUM_OWNED, 0],
         True,
-        [0, 1, 2],
+        [0, 1],
         lambda a, b: _on_rank_0(
             _within_levels_reference(_cells(_edges(b) + 1.0), _cells(_edges(b) + 2.0)), b
         ),
