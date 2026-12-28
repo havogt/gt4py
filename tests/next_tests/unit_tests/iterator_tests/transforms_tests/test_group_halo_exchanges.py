@@ -85,6 +85,14 @@ def test_shadowed_names() -> None:
     )
 
 
+def test_alias_of_a_name_bound_in_a_branch() -> None:
+    conditional = im.if_("c", im.let("v", _f("p"))(_f("v", "p")), "p")
+    testee = im.let("p", "v")(_f(conditional, _exchange("p", 0), _exchange("b", 1)))
+    assert _group(testee) == im.let("p", "v")(
+        im.let(*_message(0, "p", "b"))(_f(conditional, _element(0, 0), _element(0, 1)))
+    )
+
+
 def test_branches_of_if_are_kept() -> None:
     conditional = im.if_("c", im.let("v", _f("v"))(_f(_bound("v", 1), _bound("w", 2))), "v")
     testee = im.let(("v", _f("a")), ("w", _f("b")))(

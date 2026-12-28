@@ -46,10 +46,13 @@ class _Flatten(eve.PreserveLocationVisitor, eve.NodeTranslator):
     uids: utils.IDGeneratorPool
     #: The names that must not be used for a value, as they have another meaning.
     names: set[str]
+    #: The names of symbols bound in a branch of an `if_` or in a stencil.
+    inner_names: set[str]
     values: dict[str, itir.Expr] = dataclasses.field(default_factory=dict)
 
     def _bind(self, name: str, value: itir.Expr) -> itir.Expr:
-        if isinstance(value, itir.SymRef):
+        # in the place of `name`, `value` could refer to another symbol of the same name
+        if isinstance(value, itir.SymRef) and value.id not in self.inner_names:
             return value
         while name in self.names:
             name = next(self.uids["__halo_let"])
@@ -127,7 +130,17 @@ def group_halo_exchanges(expr: itir.Expr, *, uids: utils.IDGeneratorPool) -> iti
             in a branch of an `if_`, it must be bound to the symbol given by `exchange_name`.
         uids: The generator for names of symbols that have to be renamed.
     """
-    flatten = _Flatten(uids=uids, names=set(symbol_ref_utils.collect_symbol_refs(expr)))
+    inner_names = {
+        str(sym.id)
+        for call in expr.pre_walk_values().if_isinstance(itir.FunCall)
+        if cpm.is_call_to(call, ("if_", "as_fieldop"))
+        for sym in call.pre_walk_values().if_isinstance(itir.Sym)
+    }
+    flatten = _Flatten(
+        uids=uids,
+        names=set(symbol_ref_utils.collect_symbol_refs(expr)),
+        inner_names=inner_names,
+    )
     result = flatten.visit(expr, symbols={})
     values = flatten.values
 
@@ -166,10 +179,7 @@ def group_halo_exchanges(expr: itir.Expr, *, uids: utils.IDGeneratorPool) -> iti
     ids = {old: new for new, old in enumerate(old_ids)}
     names = {exchange_name(old): exchange_name(new) for old, new in ids.items()}
     refs: dict[str, itir.Expr] = {old: im.ref(new) for old, new in names.items()}
-    refs |= {
-        member: im.tuple_get(i, names.get(message, message))
-        for member, (i, message) in elements.items()
-    }
+    refs |= {member: im.tuple_get(i, names[message]) for member, (i, message) in elements.items()}
 
     for name, value in reversed(bindings.items()):
         result = im.let(name, value)(result)
