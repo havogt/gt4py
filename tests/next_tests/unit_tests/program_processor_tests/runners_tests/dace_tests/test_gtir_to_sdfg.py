@@ -2220,7 +2220,11 @@ def test_gtir_if_values_with_neighbors():
         e,
         v_in,
         v,
-        gt_conn_V2E=connectivity_V2E.ndarray,
+        **{
+            f"gt_conn_{k}": v.ndarray
+            for k, v in SIMPLE_MESH.offset_provider.items()
+            if hasattr(v, "ndarray")
+        },
         **FSYMBOLS,
         **make_mesh_symbols(SIMPLE_MESH),
         __v_in_Vertex_range_0=0,

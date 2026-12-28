@@ -423,7 +423,7 @@ def gt_set_gpu_blocksize(
 
     configured_maps = 0
     for nsdfg in sdfg.all_sdfgs_recursive():
-        for state in nsdfg.all_states():
+        for state in nsdfg.states():
             scope_dict: Union[dict[Any, Any], None] = None
             cfg_id = state.parent_graph.cfg_id
             state_id = state.block_id
