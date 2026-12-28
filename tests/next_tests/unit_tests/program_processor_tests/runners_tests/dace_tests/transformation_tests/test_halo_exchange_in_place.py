@@ -48,6 +48,7 @@ class _Fixture:
 
 def _make_sdfg(
     *,
+    symbols: Sequence[str] = (),
     producer_ranges: Sequence[str] = ("0:4",),
     input_subset: str = "0:4",
     input_shape: int | str = 4,
@@ -60,6 +61,8 @@ def _make_sdfg(
     read_in_exchange_state: bool = False,
 ) -> _Fixture:
     sdfg = dace.SDFG("in_place_test")
+    for symbol in symbols:
+        sdfg.add_symbol(symbol, dace.int64)
     sdfg.add_array("source", (4,), dace.float64)
     sdfg.add_array("temporary", (input_shape,), dace.float64, transient=input_transient)
     sdfg.add_array("exchanged", (output_shape,), dace.float64, transient=output_transient)
@@ -479,6 +482,32 @@ def test_legality(kwargs: dict[str, object], expected: int) -> None:
         _assert_unchanged(fixture)
 
 
+def test_symbolic_size(tmp_path) -> None:
+    fixture = _make_sdfg(
+        symbols=("n",),
+        producer_ranges=("0:n",),
+        input_subset="0:n",
+        input_shape="Max(0, n)",
+        output_shape="Max(0, n) + 2",
+    )
+    original = copy.deepcopy(fixture.sdfg)
+    arguments, expected = _one_dimensional_runtime_case()
+    assert _apply(fixture) == 1
+    _assert_runtime(original, fixture.sdfg, arguments | {"n": np.int64(4)}, expected, tmp_path)
+
+
+def test_other_reader_of_input_access() -> None:
+    fixture = _make_sdfg()
+    fixture.sdfg.add_array("other_result", (4,), dace.float64)
+    fixture.state.add_nedge(
+        fixture.input_node,
+        fixture.state.add_access("other_result"),
+        dace.Memlet("temporary[0:4]"),
+    )
+    assert _apply(fixture) == 0
+    _assert_unchanged(fixture)
+
+
 def test_multiple_readers_of_input() -> None:
     fixture = _make_sdfg()
     fixture.sdfg.add_array("other_result", (4,), dace.float64)
@@ -518,14 +547,7 @@ def test_unsupported_producer() -> None:
     _assert_unchanged(fixture)
 
 
-def test_undefined_offset_symbol() -> None:
-    fixture = _make_sdfg()
-    fixture.exchange.owned_offsets = (dace.symbolic.pystr_to_symbolic("offset"),)
-    assert gtx_transformations.gt_exchange_halo_in_place(fixture.sdfg, validate=False) == 0
-    _assert_unchanged(fixture)
-
-
-def test_symbolic_offset_must_be_defined() -> None:
+def test_symbolic_offset() -> None:
     fixture = _make_sdfg()
     fixture.sdfg.add_symbol("offset", dace.int64)
     fixture.exchange.owned_offsets = (dace.symbolic.pystr_to_symbolic("offset"),)

@@ -37,12 +37,10 @@ def gt_exchange_halo_in_place(
 ) -> int:
     """Write eligible produced fields directly into their halo-exchange output.
 
-    Both input and output of an exchanged field must be unique among the fields of
-    that exchange. The input must be a single-use, non-view transient array that is
-    covered by supported producers. The output must have no other writers, and no
-    reads before the exchange. Producers must write the input in the exchange's
-    state. Exchanges inside maps and loop regions are ignored. A candidate is fully
-    checked before any edge is changed.
+    The input must be a transient array, but not a view, that is only read by the exchange
+    and only written in the state of the exchange, inside of the exchanged subset. The
+    output must be a transient array that is only written by the exchange and not read
+    before it. A field is fully checked before any edge is changed.
 
     Returns:
         The number of exchanged fields that were converted.
@@ -107,28 +105,17 @@ def _check_field(
 ) -> _Candidate | None:
     if state.scope_dict()[exchange] is not None:
         return None
-    parent = state.parent_graph
-    while parent.parent_graph is not None:
-        if isinstance(parent, dace.sdfg.state.LoopRegion):
-            return None
-        parent = parent.parent_graph
-
     if not isinstance(in_edge.src, dace_nodes.AccessNode) or not isinstance(
         out_edge.dst, dace_nodes.AccessNode
     ):
         return None
     input_node, output_node = in_edge.src, out_edge.dst
     input_data, output_data = input_node.data, output_node.data
-    if input_data not in single_use_data:
+    # `single_use_data` only tells that there is no other access node.
+    if input_data not in single_use_data or state.out_degree(input_node) != 1:
         return None
 
-    other_field_data = {
-        edge.data.data
-        for i, (other_in, other_out) in enumerate(exchange.field_edges(state))
-        if i != field_index
-        for edge in (other_in, other_out)
-    }
-    if input_data == output_data or not {input_data, output_data}.isdisjoint(other_field_data):
+    if input_data == output_data:
         return None
 
     input_desc, output_desc = input_node.desc(sdfg), output_node.desc(sdfg)
@@ -160,17 +147,12 @@ def _check_field(
     out_subset = out_edge.data.get_dst_subset(out_edge, state)
     if in_subset is None or in_subset.dims() != len(owned_offset):
         return None
-    full_input = dace_sbs.Range.from_array(input_desc)
-    if not (_covers(full_input, in_subset) and _covers(in_subset, full_input)):
-        return None
     offsets = tuple(
         out_start + owned_start - in_start
         for out_start, owned_start, in_start in zip(
             out_subset.min_element(), owned_offset, in_subset.min_element(), strict=True
         )
     )
-    if not _symbols_are_defined(sdfg, offsets):
-        return None
     if in_edge.data.allow_oob or out_edge.data.allow_oob:
         return None
 
@@ -280,16 +262,6 @@ def _covers(covering: dace_sbs.Range, covered: dace_sbs.Range) -> bool:
     if covering.dims() != covered.dims():
         return False
     return covering.covers(covered) is True
-
-
-def _symbols_are_defined(sdfg: dace.SDFG, expressions: Sequence[dace_sym.SymbolicType]) -> bool:
-    defined = set(sdfg.symbols) | set(sdfg.constants_prop)
-    return all(
-        str(symbol) in defined
-        for expression in expressions
-        if dace_sym.issymbolic(expression)
-        for symbol in expression.free_symbols
-    )
 
 
 def _is_non_data_use(sdfg: dace.SDFG, data: str) -> bool:
