@@ -159,5 +159,7 @@ class _InlineDomainLets(PreserveLocationVisitor, NodeTranslator):
 _N = TypeVar("_N", bound=itir.Node)
 
 
-def canonicalize_domain_argument(node: _N) -> _N:
-    return _CanonicalizeDomainArgument.apply(_InlineDomainLets().visit(node))
+def canonicalize_domain_argument(node: _N, *, keep_evaluation_order: bool = False) -> _N:
+    return _CanonicalizeDomainArgument.apply(
+        _InlineDomainLets().visit(node), keep_evaluation_order=keep_evaluation_order
+    )
