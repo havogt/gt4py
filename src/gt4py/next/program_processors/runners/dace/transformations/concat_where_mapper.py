@@ -24,7 +24,10 @@ from dace.transformation.passes import analysis as dace_analysis
 from ordered_set import OrderedSet
 
 from gt4py.next import config as gtx_config
-from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
+from gt4py.next.program_processors.runners.dace import (
+    sdfg_utils as gtx_dace_utils,
+    transformations as gtx_transformations,
+)
 
 
 @dace_properties.make_properties
@@ -1070,7 +1073,6 @@ def _replace_single_read(
             this_prod_access.append(
                 f"(({prod_offset}) + (({consumer_access}) - ({prod_supply_start})))"
             )
-        prod_accesses.append(", ".join(this_prod_access))
         select_conds.append(" and ".join(this_select_cond))
 
         # Generate the name of the input that is used.
@@ -1081,15 +1083,20 @@ def _replace_single_read(
             # Data is not known, so create a new name.
             tlet_inputs.append(f"__in{i}")
             tinput_map[producer_spec.data_name] = (tlet_inputs[-1], producer_spec)
+        prod_accesses.append(
+            gtx_dace_utils.make_tasklet_array_access(
+                tlet_inputs[-1], this_prod_access, producer_spec.desc.shape
+            )
+        )
 
     # This writes the Tasklet code as a series of nested `?:` operators.
-    def write_tasklet_code(tlet_inputs, select_conds, prod_accesses):  # type: ignore[no-untyped-def]
-        if len(tlet_inputs) == 2:
-            return f"{tlet_inputs[0]}[{prod_accesses[0]}] if ({select_conds[0]}) else {tlet_inputs[1]}[{prod_accesses[1]}]"
-        assert len(tlet_inputs) > 2
-        return f"{tlet_inputs[0]}[{prod_accesses[0]}] if ({select_conds[0]}) else ({write_tasklet_code(tlet_inputs[1:], select_conds[1:], prod_accesses[1:])})"
+    def write_tasklet_code(select_conds: Sequence[str], prod_accesses: Sequence[str]) -> str:
+        if len(prod_accesses) == 2:
+            return f"{prod_accesses[0]} if ({select_conds[0]}) else {prod_accesses[1]}"
+        assert len(prod_accesses) > 2
+        return f"{prod_accesses[0]} if ({select_conds[0]}) else ({write_tasklet_code(select_conds[1:], prod_accesses[1:])})"
 
-    tlet_code = f"{tlet_output} = {write_tasklet_code(tlet_inputs, select_conds, prod_accesses)}"
+    tlet_code = f"{tlet_output} = {write_tasklet_code(select_conds, prod_accesses)}"
 
     # Create the access Tasklet.
     names_of_existing_tasklets = {

@@ -1944,3 +1944,42 @@ def test_concat_where_multiple_producers(nb_producers: int):
 
     csdfg = util.compile_and_run_sdfg(sdfg, **res)
     assert util.compare_sdfg_res(ref=ref, res=res)
+
+
+@pytest.mark.parametrize("a_shape", [(1, 6), (6, 1), (1, 1)])
+def test_concat_where_producer_with_dimensions_of_size_one(a_shape: tuple[int, int]):
+    """In a Tasklet the dimensions of size one can not be indexed."""
+    sdfg = dace.SDFG(util.unique_name("concat_where_replacer_dimensions_of_size_one"))
+    state = sdfg.add_state()
+    sdfg.add_array("a", shape=a_shape, dtype=dace.float64, transient=False)
+    sdfg.add_array("b", shape=(6, 6), dtype=dace.float64, transient=False)
+    rows, columns = a_shape
+    c_shape = (rows, columns + 6)
+    sdfg.add_array("c", shape=c_shape, dtype=dace.float64, transient=True)
+    sdfg.add_array("d", shape=c_shape, dtype=dace.float64, transient=False)
+    a, b, c, d = (state.add_access(name) for name in "abcd")
+
+    state.add_nedge(a, c, dace.Memlet(f"a[0:{rows}, 0:{columns}] -> [0:{rows}, 0:{columns}]"))
+    state.add_nedge(b, c, dace.Memlet(f"b[0:{rows}, 0:6] -> [0:{rows}, {columns}:{columns + 6}]"))
+    state.add_mapped_tasklet(
+        "computation",
+        map_ranges={"__i": f"0:{rows}", "__j": f"0:{columns + 6}"},
+        inputs={"__in": dace.Memlet("c[__i, __j]")},
+        code="__out = __in + 1.0",
+        outputs={"__out": dace.Memlet("d[__i, __j]")},
+        input_nodes={c},
+        output_nodes={d},
+        external_edges=True,
+    )
+    sdfg.validate()
+
+    ref, res = util.make_sdfg_args(sdfg)
+    util.compile_and_run_sdfg(sdfg, **ref)
+
+    nb_applies = gtx_transformations.gt_apply_concat_where_replacement_on_sdfg(
+        sdfg=sdfg, validate_all=True
+    )
+    assert nb_applies == 1
+
+    util.compile_and_run_sdfg(sdfg, **res)
+    assert util.compare_sdfg_res(ref=ref, res=res)

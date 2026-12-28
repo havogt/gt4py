@@ -193,6 +193,38 @@ def test_concat_where_single_level_restricted_domain_broadcast(
     cases.verify(cartesian_case, testee, a, b, out=out, ref=ref)
 
 
+@pytest.mark.uses_origin
+@pytest.mark.uses_cartesian_shift
+def test_corner_points_in_expression(cartesian_case, static_domains: bool):
+    """Only the corner points get another value, thus some temporaries have a size of one."""
+
+    @gtx.field_operator
+    def corners(d: cases.IJKField, south: cases.IJKField, north: cases.IJKField) -> cases.IJKField:
+        low = concat_where(IDim == 0, south, concat_where(IDim == 7, south, d))
+        high = concat_where(IDim == 0, north, concat_where(IDim == 7, north, d))
+        return concat_where(JDim == 0, low, concat_where(JDim == 7, high, d))
+
+    @gtx.field_operator
+    def testee(q: cases.IJKField, r: cases.IJKField) -> cases.IJKField:
+        d = q(JDim - 1) - q + r
+        return q * corners(d, d - q(JDim - 1), d + q)
+
+    @gtx.program(static_domains=static_domains)
+    def testee_program(q: cases.IJKField, r: cases.IJKField, out: cases.IJKField):
+        testee(q, r, out=out, domain={IDim: (0, 8), JDim: (0, 8), KDim: (0, 6)})
+
+    sizes = {IDim: 8, JDim: 8, KDim: 6}
+    q = cases.allocate(cartesian_case, testee_program, "q", sizes=sizes, extend={JDim: (1, 0)})()
+    r = cases.allocate(cartesian_case, testee_program, "r", sizes=sizes)()
+    out = cases.allocate(cartesian_case, testee_program, "out", sizes=sizes)()
+    south, center = q.asnumpy()[:, :-1], q.asnumpy()[:, 1:]
+    ref = south - center + r.asnumpy()
+    for i in (0, 7):
+        ref[i, 0] -= south[i, 0]
+        ref[i, 7] += center[i, 7]
+    cases.verify(cartesian_case, testee_program, q, r, out=out, ref=center * ref)
+
+
 def test_boundary_single_layer_3d_bc(cartesian_case, static_domains: bool):
     @gtx.field_operator(static_domains=static_domains)
     def testee(interior: cases.IJKField, boundary: cases.IJKField) -> cases.IJKField:
