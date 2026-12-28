@@ -62,9 +62,7 @@ def _read_domains(domain: infer_domain.DomainAccess) -> list[domain_utils.Symbol
 
 
 def _stored_domain(
-    value: itir.Expr,
-    domain: infer_domain.DomainAccess,
-    domain_if_never_read: domain_utils.SymbolicDomain | None = None,
+    value: itir.Expr, domain: infer_domain.DomainAccess
 ) -> infer_domain.DomainAccess:
     """
     Return where to store the result of exchanging `value` that is read on `domain`.
@@ -72,17 +70,12 @@ def _stored_domain(
     The elements of a `make_tuple` have a domain each, unless all are equal. A tuple computed as a
     whole has a single one.
     """
-    read_domains = _read_domains(domain)
     if cpm.is_call_to(value, "make_tuple"):
         assert isinstance(domain, tuple)
-        elements = tuple(
-            _stored_domain(v, d, domain_if_never_read or read_domains[0])
-            for v, d in zip(value.args, domain, strict=True)
-        )
+        elements = tuple(_stored_domain(v, d) for v, d in zip(value.args, domain, strict=True))
         return elements[0] if all(element == elements[0] for element in elements) else elements
-    if not read_domains:
-        assert domain_if_never_read is not None
-        return domain_if_never_read
+    read_domains = _read_domains(domain)
+    assert read_domains
     return domain_utils.domain_union(*read_domains)
 
 
