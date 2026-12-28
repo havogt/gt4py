@@ -496,6 +496,37 @@ def _make_access_index_for_field(
         return dace.subsets.Range.from_string("0")
 
 
+def _propagate_dimensions_of_size_one(
+    outer_sdfg: dace.SDFG,
+    inner_sdfg: dace.SDFG,
+    data_args: Mapping[str, gtir_to_sdfg_types.FieldopData | None],
+) -> None:
+    """Set the size of the dimensions of `inner_sdfg` arrays to one, where the outer array has size one.
+
+    The shape of the arrays in a nested SDFG is symbolic. It is only known after the
+    symbol mapping was applied, but the code to access an array inside a Tasklet
+    depends on which dimensions have size one, see `make_tasklet_array_access()`.
+
+    Args:
+        outer_sdfg: The parent SDFG.
+        inner_sdfg: The nested SDFG, before the lambda expression is lowered into it.
+        data_args: The data passed as arguments to the nested SDFG. All other arrays
+            have the same name in the parent SDFG.
+    """
+    for name, inner_desc in inner_sdfg.arrays.items():
+        if name not in data_args:
+            outer_desc = outer_sdfg.arrays[name]
+        elif (arg := data_args[name]) is not None:
+            outer_desc = arg.dc_node.desc(outer_sdfg)
+        else:
+            continue
+        if isinstance(inner_desc, dace.data.Array):
+            inner_desc.shape = tuple(
+                1 if outer_size == 1 else inner_size
+                for inner_size, outer_size in zip(inner_desc.shape, outer_desc.shape, strict=True)
+            )
+
+
 def flatten_tuple_args(
     args: Iterable[
         tuple[gtir.Sym, gtir_to_sdfg_types.FieldopResult | gtir_to_sdfg_types.SymbolicData]
@@ -1320,6 +1351,7 @@ class GTIRToSDFG(eve.NodeVisitor, SDFGBuilder):
             symbolic_inputs=set(symbolic_args.keys()),
             capture_scope_symbols=True,
         )
+        _propagate_dimensions_of_size_one(ctx.sdfg, lambda_ctx.sdfg, lambda_arg_nodes)
 
         lambda_result = self.visit(node.expr, ctx=lambda_ctx)
 

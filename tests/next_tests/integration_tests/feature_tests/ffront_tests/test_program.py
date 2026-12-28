@@ -15,15 +15,23 @@ import numpy as np
 import pytest
 
 import gt4py.next as gtx
-from gt4py.next import errors, constructors, common
+from gt4py.next import errors, constructors, common, int32, neighbor_sum
 
 from next_tests.integration_tests import cases
 from next_tests.integration_tests.cases import (
+    E2V,
+    E2VDim,
+    Edge,
     IDim,
     JDim,
+    KDim,
+    Vertex,
     cartesian_case,
     exec_alloc_descriptor,
+    unstructured_case,
+    unstructured_case_3d,
 )
+from next_tests.integration_tests.cases_utils import mesh_descriptor
 from next_tests.fixtures.past_common import (
     copy_program_def,
     copy_restrict_program_def,
@@ -358,3 +366,61 @@ def test_parameters_named_like_binding_identifiers(cartesian_case):
     ref[start:stop] = inp.asnumpy()[start:stop] + 10
 
     cases.verify(cartesian_case, testee, inp, out, start, stop, 1, 2, 3, 4, inout=out, ref=ref)
+
+
+@pytest.mark.uses_unstructured_shift
+@pytest.mark.uses_scalar_in_domain
+@pytest.mark.parametrize("one_edge, one_level", [(False, True), (True, False), (True, True)])
+def test_unstructured_shift_of_temporary_with_one_point(
+    unstructured_case_3d, one_edge: bool, one_level: bool
+):
+    """The temporary has a size of one in the dimensions in which the domain has one point."""
+
+    @gtx.field_operator
+    def testee_op(
+        a: gtx.Field[gtx.Dims[Vertex, KDim], int32],
+    ) -> gtx.Field[gtx.Dims[Edge, KDim], int32]:
+        tmp = a * 2
+        return tmp(E2V[0]) + neighbor_sum(tmp(E2V), axis=E2VDim)
+
+    @gtx.program
+    def one_level_prog(
+        a: gtx.Field[gtx.Dims[Vertex, KDim], int32],
+        edge: int32,
+        level: int32,
+        out: gtx.Field[gtx.Dims[Edge, KDim], int32],
+    ):
+        testee_op(a, out=out, domain={Edge: (0, edge), KDim: (level - 1, level)})
+
+    @gtx.program
+    def one_edge_prog(
+        a: gtx.Field[gtx.Dims[Vertex, KDim], int32],
+        edge: int32,
+        level: int32,
+        out: gtx.Field[gtx.Dims[Edge, KDim], int32],
+    ):
+        testee_op(a, out=out, domain={Edge: (0, 1), KDim: (0, level)})
+
+    @gtx.program
+    def one_point_prog(
+        a: gtx.Field[gtx.Dims[Vertex, KDim], int32],
+        edge: int32,
+        level: int32,
+        out: gtx.Field[gtx.Dims[Edge, KDim], int32],
+    ):
+        testee_op(a, out=out, domain={Edge: (0, 1), KDim: (level - 1, level)})
+
+    edge, level = 3, 4
+    testee = {
+        (False, True): one_level_prog,
+        (True, False): one_edge_prog,
+        (True, True): one_point_prog,
+    }[one_edge, one_level]
+    a = cases.allocate(unstructured_case_3d, testee, "a")()
+    out = cases.allocate(unstructured_case_3d, testee, "out")()
+    e2v_table = unstructured_case_3d.offset_provider["E2V"].asnumpy()
+    region = (slice(0, 1 if one_edge else edge), slice(level - 1 if one_level else 0, level))
+    ref = out.asnumpy().copy()
+    tmp = a.asnumpy()[e2v_table] * 2
+    ref[region] = (tmp[:, 0] + tmp.sum(axis=1))[region]
+    cases.verify(unstructured_case_3d, testee, a, edge, level, out=out, ref=ref)

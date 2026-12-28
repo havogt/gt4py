@@ -19,6 +19,7 @@ import dace
 import numpy as np
 import pytest
 
+import gt4py.next as gtx
 from gt4py.next import common as gtx_common
 from gt4py.next.iterator import ir as gtir
 from gt4py.next.iterator.ir_utils import domain_utils, ir_makers as im
@@ -29,6 +30,7 @@ from gt4py.next.type_system import type_specifications as ts
 
 from next_tests.integration_tests.cases_utils import (
     Cell,
+    E2VDim,
     Edge,
     IDim,
     JDim,
@@ -1137,6 +1139,61 @@ def test_gtir_connectivity_shift():
             __e2v_offset_Edge_stride=1,
         )
         assert np.allclose(ce, ref)
+
+
+def test_gtir_connectivity_shift_dynamic_offset_one_neighbor():
+    table = np.array([[2], [0], [3], [1]], dtype=np.int32)
+    connectivity = gtx.as_connectivity([Edge, E2VDim], Vertex, table)
+    num_edges, num_vertices = 4, 5
+
+    testee = gtir.Program(
+        id="connectivity_shift_dynamic_offset_one_neighbor",
+        function_definitions=[],
+        params=[
+            gtir.Sym(id="edges", type=EFTYPE),
+            gtir.Sym(id="vertices", type=VFTYPE),
+            gtir.Sym(id="offset", type=ts.FieldType(dims=[Edge], dtype=SIZE_TYPE)),
+        ],
+        declarations=[],
+        body=[
+            gtir.SetAt(
+                expr=im.as_fieldop(
+                    im.lambda_("it", "off")(
+                        im.deref(
+                            im.call(im.call("shift")(im.ensure_offset("E2V"), im.deref("off")))(
+                                "it"
+                            )
+                        )
+                    )
+                )("vertices", "offset"),
+                domain=im.get_field_domain(gtx_common.GridType.UNSTRUCTURED, "edges", [Edge]),
+                target=gtir.SymRef(id="edges"),
+            )
+        ],
+    )
+    sdfg = build_dace_sdfg(testee, {"E2V": connectivity})
+
+    vertices = np.random.rand(num_vertices)
+    edges = np.empty(num_edges)
+    sdfg(
+        edges,
+        vertices,
+        offset=np.zeros(num_edges, dtype=np.int32),
+        gt_conn_E2V=table,
+        __edges_Edge_range_0=0,
+        __edges_Edge_range_1=num_edges,
+        __edges_Edge_stride=1,
+        __vertices_Vertex_range_0=0,
+        __vertices_Vertex_range_1=num_vertices,
+        __vertices_Vertex_stride=1,
+        __offset_Edge_range_0=0,
+        __offset_Edge_range_1=num_edges,
+        __offset_Edge_stride=1,
+        __gt_conn_E2V_source_size=num_edges,
+        __gt_conn_E2V_source_stride=1,
+        __gt_conn_E2V_neighbor_stride=1,
+    )
+    assert np.allclose(edges, vertices[table[:, 0]])
 
 
 def test_gtir_connectivity_shift_chain():

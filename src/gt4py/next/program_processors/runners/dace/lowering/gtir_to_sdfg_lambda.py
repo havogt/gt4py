@@ -46,6 +46,7 @@ from gt4py.next.iterator.type_system import type_specifications as it_ts
 from gt4py.next.program_processors.runners.dace import (
     library_nodes as gtx_library_nodes,
     sdfg_args as gtx_dace_args,
+    sdfg_utils as gtx_dace_utils,
 )
 from gt4py.next.program_processors.runners.dace.lowering import (
     gtir_python_codegen,
@@ -690,17 +691,20 @@ class LambdaToDataflow(eve.NodeVisitor):
         # here `internals` refer to the names used as index in the tasklet code string:
         # an index can be either a connector name (for dynamic/indirect indices)
         # or a symbol value (for literal values and scalar arguments).
-        index_internals = ",".join(
+        index_internals = [
             str(index.value - offset)
             if isinstance(index := arg_expr.indices[dim], SymbolExpr)
             else f"{IndexConnectorFmt.format(dim=dim.value)} - {offset}"
             for (dim, offset) in arg_expr.field_domain
+        ]
+        field_access = gtx_dace_utils.make_tasklet_array_access(
+            "field", index_internals, field_desc.shape
         )
         deref_node, connector_mapping = self._add_tasklet(
             name="deref",
             inputs={"field"} | set(index_connectors),
             outputs={"val"},
-            code=f"val = field[{index_internals}]",
+            code=f"val = {field_access}",
         )
         # add new termination point for the field parameter
         self._add_input_data_edge(
@@ -1207,9 +1211,12 @@ class LambdaToDataflow(eve.NodeVisitor):
         index_connector = "__index"
         field_connector = "__field"
         output_connector = "__val"
-        tasklet_expression = (
-            f"{output_connector} = {field_connector}[{index_connector} - {field_codomain_origin}]"
+        field_access = gtx_dace_utils.make_tasklet_array_access(
+            field_connector,
+            [f"{index_connector} - {field_codomain_origin}"],
+            field_slice.dc_node.desc(self.sdfg).shape,
         )
+        tasklet_expression = f"{output_connector} = {field_access}"
         input_memlets = {
             field_connector: self.sdfg.make_array_memlet(field_slice.dc_node.data),
             index_connector: dace.Memlet(data=conn_slice.dc_node.data, subset=neighbor_idx),
@@ -1703,11 +1710,14 @@ class LambdaToDataflow(eve.NodeVisitor):
         or computed by another tasklet (`DataExpr`).
         """
         new_index_connector = "neighbor_index"
+        table_access = gtx_dace_utils.make_tasklet_array_access(
+            "table", [origin_index.value, "offset"], offset_table_node.desc(self.sdfg).shape
+        )
         tasklet_node, connector_mapping = self._add_tasklet(
             "dynamic_neighbor_offset",
             {"table", "offset"},
             {new_index_connector},
-            f"{new_index_connector} = table[{origin_index.value}, offset]",
+            f"{new_index_connector} = {table_access}",
         )
         self._add_input_data_edge(
             offset_table_node,

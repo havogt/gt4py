@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Final
 
 
@@ -69,3 +70,24 @@ def is_compile_time_size(expr: Any) -> bool:
         False
     """
     return str(expr).isdigit()
+
+
+def make_tasklet_array_access(connector: str, indices: Sequence[Any], shape: Sequence[Any]) -> str:
+    """Create the Tasklet code that accesses one element of a fully connected array.
+
+    Inside a Tasklet DaCe removes the dimensions of size one from the array, thus
+    they can not be indexed.
+
+    Args:
+        connector: Name of the connector to which the full array is connected.
+        indices: The index for every dimension of the array.
+        shape: Shape of the array.
+
+    Examples:
+        >>> make_tasklet_array_access("field", ["i", "0", "k"], [10, 1, 20])
+        'field[i, k]'
+        >>> make_tasklet_array_access("field", ["0", "0"], [1, 1])
+        'field'
+    """
+    used_indices = [str(index) for index, size in zip(indices, shape, strict=True) if size != 1]
+    return f"{connector}[{', '.join(used_indices)}]" if used_indices else connector
