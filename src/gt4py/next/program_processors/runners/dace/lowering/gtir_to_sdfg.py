@@ -1363,8 +1363,8 @@ class GTIRToSDFG(eve.NodeVisitor, SDFGBuilder):
             ctx.state.remove_nodes_from(unused_access_nodes)
 
         def construct_output_for_nested_sdfg(
-            inner_data: gtir_to_sdfg_types.FieldopData,
-        ) -> gtir_to_sdfg_types.FieldopData:
+            inner_data: gtir_to_sdfg_types.FieldopData | None,
+        ) -> gtir_to_sdfg_types.FieldopData | None:
             """
             This function makes a data container that lives inside a nested SDFG, denoted by `inner_data`,
             available in the parent SDFG.
@@ -1377,6 +1377,9 @@ class GTIRToSDFG(eve.NodeVisitor, SDFGBuilder):
             The same happens to symbols available in the lambda context but not explicitly passed as lambda
             arguments, that are simply returned by the lambda: it can be directly accessed in the parent SDFG.
             """
+            if inner_data is None:
+                # The domain of this tuple element is `NEVER`: nothing reads it.
+                return None
             if not inner_data.dc_node.desc(lambda_ctx.sdfg).transient:
                 # This is inout data: some global associated to an input connector
                 # is also a sink node of the lambda dataflow. This can happen, for

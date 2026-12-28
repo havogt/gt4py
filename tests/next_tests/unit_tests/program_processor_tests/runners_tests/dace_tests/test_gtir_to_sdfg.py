@@ -1949,6 +1949,43 @@ def test_gtir_let_lambda_with_tuple1():
     assert np.allclose(z_fields[1], b_ref)
 
 
+def test_gtir_let_lambda_with_unused_tuple_element():
+    testee = gtir.Program(
+        id="let_lambda_with_unused_tuple_element",
+        function_definitions=[],
+        params=[
+            gtir.Sym(id="x", type=IFTYPE),
+            gtir.Sym(id="y", type=IFTYPE),
+            gtir.Sym(id="z", type=IFTYPE),
+        ],
+        declarations=[],
+        body=[
+            gtir.SetAt(
+                expr=im.tuple_get(
+                    0,
+                    im.let("p", im.op_as_fieldop("plus")("x", "y"))(
+                        im.make_tuple(
+                            im.op_as_fieldop("multiplies")("p", "x"),
+                            "y",
+                        )
+                    ),
+                ),
+                domain=im.get_field_domain(gtx_common.GridType.CARTESIAN, "z", [IDim]),
+                target=gtir.SymRef(id="z"),
+            )
+        ],
+    )
+
+    a = np.random.rand(N)
+    b = np.random.rand(N)
+    c = np.empty_like(a)
+
+    sdfg = build_dace_sdfg(testee, CARTESIAN_OFFSETS)
+
+    sdfg(a, b, c, **FSYMBOLS)
+    assert np.allclose(c, (a + b) * a)
+
+
 def test_gtir_let_lambda_with_tuple2():
     inner_domain = im.get_field_domain(gtx_common.GridType.CARTESIAN, "x", [IDim])
     val = np.random.rand()
