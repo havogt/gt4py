@@ -322,10 +322,13 @@ class _PlacementSearch:
 
     def run(self) -> dict[int, list[Chain]]:
         """Return the extent of each value to exchange."""
+        unserved = self._unserved()
+        if unserved is None:
+            return {}
         exchanged = self._cheapest_set()
         if exchanged is None:
-            input_name, chain = self._unserved()
-            raise InfeasibleHaloExchangeError(input_name, chain)
+            index, chain = unserved
+            raise InfeasibleHaloExchangeError(self.graph.values[index].input_name, chain)
         demands = self._demands(exchanged)
         return {i: sorted(chain for chain in demands[i] if chain) for i in sorted(exchanged)}
 
@@ -378,12 +381,13 @@ class _PlacementSearch:
                         {request(source, chain + step): 1, **exchanged_instead, requested: -1}, 0
                     )
 
-        for cost in (num_fields, chain_lengths, dict.fromkeys(chain_lengths, 1)):
+        if (minimum := problem.minimize(num_fields)) is None:
+            return None
+        budget = minimum
+        problem.add_constraint({variable: -c for variable, c in num_fields.items()}, -minimum)
+        for cost in (chain_lengths, dict.fromkeys(chain_lengths, 1)):
             minimum = problem.minimize(cost)
-            if minimum is None:
-                return None
-            if cost is num_fields:
-                budget = minimum
+            assert minimum is not None
             problem.add_constraint({variable: -c for variable, c in cost.items()}, -minimum)
 
         # Make the set unique by selecting the value closest to the outputs, one after the other.
@@ -431,10 +435,14 @@ class _PlacementSearch:
     def _is_candidate(self, index: int, chain: Chain) -> bool:
         return self.graph.values[index].is_exchangeable and self._is_reachable(None, chain)
 
-    def _unserved(self) -> tuple[str | None, Chain]:
-        """Return the input and chain of the request that the fewest exchanges could serve."""
+    def _unserved(self) -> tuple[int, Chain] | None:
+        """
+        Return the request that the fewest exchanges could serve.
+
+        Only requests that are not served without exchanges are considered.
+        """
         unserved = {
-            (value.input_name, chain): number + self._is_candidate(index, chain)
+            (index, chain): number + self._is_candidate(index, chain)
             for index, (value, demands) in enumerate(
                 zip(self.graph.values, self._demands(frozenset()), strict=True)
             )
@@ -442,7 +450,7 @@ class _PlacementSearch:
             for chain, number in demands.items()
             if not self._is_reachable(value.input_name, chain)
         }
-        return min(unserved, key=lambda request: unserved[request])
+        return min(unserved, key=lambda request: unserved[request], default=None)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -661,6 +669,7 @@ def place_halo_exchanges(
 
     Raises:
         InfeasibleHaloExchangeError: If no set of exchanges is sufficient.
+        ImportError: If exchanges are needed and `scipy` is not installed.
         ValueError: If `program` is not a single `SetAt` or already contains halo exchanges, if
             the condition of an `if_` on fields or a vertical bound depends on a rank-dependent
             parameter, or if the value of such a parameter does not fit its type.

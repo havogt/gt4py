@@ -754,6 +754,36 @@ def test_infeasible() -> None:
     assert (exc_info.value.input_name, exc_info.value.chain) == ("a", ("C2E",))
 
 
+def test_infeasible_field_of_a_tuple_input_is_reported() -> None:
+    list_type = ts.ListType(
+        element_type=float64,
+        offset_type=common.Dimension("C2E", kind=common.DimensionKind.LOCAL),
+    )
+    list_field = ts.FieldType(dims=[Cell], dtype=list_type)
+    lists = [im.list_get(0, im.deref(im.shift("E2C", 0)(name))) for name in ("x", "z")]
+    stencil = im.lambda_("x", "y", "z")(
+        im.plus(im.plus(lists[0], im.deref(im.shift("E2C", 0)("y"))), lists[1])
+    )
+    testee = _program(
+        im.as_fieldop(stencil)(im.tuple_get(0, "t"), im.tuple_get(1, "t"), "b"),
+        {"t": ts.TupleType(types=[list_field, CELL_FIELD]), "b": list_field},
+        (Edge,),
+    )
+    with pytest.raises(InfeasibleHaloExchangeError, match="input 't'"):
+        _place(testee, lambda name, chain: name is None)
+
+
+@pytest.mark.parametrize("dim", [Cell, K])
+def test_scipy_is_not_needed_without_exchanges(
+    dim: common.Dimension, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    testee = _program(
+        _stencil(1.0, None)("a"), {"a": ts.FieldType(dims=[dim], dtype=float64)}, (dim,)
+    )
+    assert _exchanges(_place(testee, _up_to(0))) == []
+
+
 def test_unread_computed_value_is_not_silently_accepted() -> None:
     constant = _stencil(1.0, domain=Edge)()
     testee = _program(_stencil(2.0, "C2E")(constant), {}, (Cell,))
