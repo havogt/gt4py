@@ -95,6 +95,16 @@ class _Availability:
         return name is None and len(chain) <= self.max_chain_length
 
 
+@dataclasses.dataclass(frozen=True)
+class _ValidNeighbors:
+    """All fields, including inputs, are available up to the end of one chain."""
+
+    chain: tuple[str, ...]
+
+    def __call__(self, name: str | None, chain: tuple[str, ...]) -> bool:
+        return chain == self.chain[: len(chain)]
+
+
 def _global_indices(rank: int) -> np.ndarray:
     """Global indices of the cells (or edges) stored on `rank`, first the owned ones."""
     start = rank * NUM_OWNED
@@ -156,7 +166,7 @@ def _from_limit(inside: itir.Expr | str, outside: itir.Expr | str) -> itir.Expr:
     return im.concat_where(im.domain(UNSTRUCTURED, {Cell: ("limit", INFINITY)}), inside, outside)
 
 
-def _program(expr: itir.Expr) -> itir.Program:
+def _program(expr: itir.Expr, num_cells: int = NUM_OWNED) -> itir.Program:
     return itir.Program(
         id="testee",
         function_definitions=[],
@@ -172,7 +182,7 @@ def _program(expr: itir.Expr) -> itir.Program:
         body=[
             itir.SetAt(
                 expr=expr,
-                domain=im.domain(UNSTRUCTURED, {Cell: (0, NUM_OWNED), K: (1, NUM_LEVELS)}),
+                domain=im.domain(UNSTRUCTURED, {Cell: (0, num_cells), K: (1, NUM_LEVELS)}),
                 target=im.ref("out"),
             )
         ],
@@ -296,16 +306,36 @@ def _run_on_ranks(
     sdfgs: list[dace.SDFG], limits: list[int], flag: bool, build_folder
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[list[int]]]:
     """Return the inputs `a` and `b`, the output and the ids of the exchanges of each rank."""
-    rng = np.random.default_rng(42)
-    a, b = rng.random((2, NUM_POINTS, NUM_LEVELS))
-    out = np.full((NUM_POINTS, NUM_LEVELS), np.nan)
-    exchange = _SimulatedExchange()
+    a, b = np.random.default_rng(42).random((2, NUM_POINTS, NUM_LEVELS))
     compiled = [_compile(sdfg, build_folder) for sdfg in sdfgs]
+    local_inputs = []
+    for rank in range(NUM_RANKS):
+        local_inputs.append([values[_global_indices(rank)] for values in (a, b)])
+        for local in local_inputs[rank]:
+            local[NUM_OWNED:] = np.nan
+    local_outputs, ids = _run_with_local_inputs(sdfgs, compiled, limits, flag, local_inputs)
+    return a, b, _gather(local_outputs), ids
+
+
+def _gather(local_fields: list[np.ndarray]) -> np.ndarray:
+    """Return the global field with the values of the ranks that own them."""
+    return np.concatenate([field[:NUM_OWNED] for field in local_fields])
+
+
+def _run_with_local_inputs(
+    sdfgs: list[dace.SDFG],
+    compiled: list[dace.codegen.CompiledSDFG],
+    limits: list[int],
+    flag: bool,
+    local_inputs: list[list[np.ndarray]],
+) -> tuple[list[np.ndarray], list[list[int]]]:
+    """Return the output, with halo points, and the ids of the exchanges of each rank."""
+    exchange = _SimulatedExchange()
+    local_outputs = [np.full((NUM_OWNED + 2, NUM_LEVELS), np.nan) for _ in range(NUM_RANKS)]
 
     def run(rank: int) -> None:
-        indices = _global_indices(rank)
         function = exchange.function(rank)
-        local_out = np.full((len(indices), NUM_LEVELS), np.nan)
+        local_out = local_outputs[rank]
         args = {
             "flag": flag,
             "limit": limits[rank],
@@ -313,9 +343,7 @@ def _run_on_ranks(
             **_field_args("out", Cell, local_out),
             **_field_args("k_offset", Cell, np.zeros_like(local_out, dtype=np.int32)),
         }
-        for name, dim, values in (("a", Edge, a), ("b", Cell, b)):
-            local = values[indices]
-            local[NUM_OWNED:] = np.nan
+        for name, dim, local in zip(("a", "b"), (Edge, Cell), local_inputs[rank], strict=True):
             args |= _field_args(name, dim, local)
         for name, connectivity in _offset_provider(rank).items():
             table = connectivity.ndarray.copy()
@@ -331,7 +359,6 @@ def _run_on_ranks(
             compiled[rank](**{name: arg for name, arg in args.items() if name in names})
         except BaseException as error:
             exchange.errors.append(error)
-        out[indices[:NUM_OWNED]] = local_out[:NUM_OWNED]
 
     threads = [threading.Thread(target=run, args=(rank,), daemon=True) for rank in range(NUM_RANKS)]
     for thread in threads:
@@ -340,7 +367,7 @@ def _run_on_ranks(
         thread.join(timeout=60)
     assert not any(thread.is_alive() for thread in threads)
     assert exchange.errors == []
-    return a, b, out, exchange.ids
+    return local_outputs, exchange.ids
 
 
 def _scan(expr: itir.Expr) -> itir.Expr:
@@ -593,6 +620,46 @@ PROGRAMS: dict[str, tuple[itir.Expr, list[int], bool, list[int], Reference]] = {
         _tuple_reference,
     ),
 }
+
+
+@pytest.mark.parametrize("auto_optimize", [False, True])
+@pytest.mark.parametrize("delivers_halo", [False, True])
+def test_steps_in_a_row_on_simulated_ranks(
+    delivers_halo: bool, auto_optimize: bool, tmp_path
+) -> None:
+    """The input `b` of a step is the output of the previous one, including the halo."""
+    neighbors = ("C2E", "E2C")
+    halo = dataclasses.replace(
+        _halo(),
+        is_available=_ValidNeighbors(neighbors),
+        output_extents=((neighbors,),) if delivers_halo else (),
+    )
+    expr = _to_cells(_to_edges("b", 1.0), 2.0)
+    translator = DaCeTranslator(
+        device_type=core_defs.DeviceType.CPU,
+        auto_optimize=auto_optimize,
+        auto_optimize_args={},
+        async_sdfg_call=False,
+        use_metrics=False,
+    )
+    sdfgs = [
+        translator.generate_sdfg(_program(expr, NUM_OWNED + 2), _offset_provider(rank), halo)
+        for rank in range(NUM_RANKS)
+    ]
+    compiled = [_compile(sdfg, tmp_path) for sdfg in sdfgs]
+    expected = np.random.default_rng(42).random((NUM_POINTS, NUM_LEVELS))
+    b = [expected[_global_indices(rank)] for rank in range(NUM_RANKS)]
+    for _ in range(2):
+        inputs = [[np.full_like(local, np.nan), local] for local in b]
+        b, ids = _run_with_local_inputs(sdfgs, compiled, [0, 0], True, inputs)
+        assert ids == [[0] if delivers_halo else []] * NUM_RANKS
+        expected = _cells(_edges(expected) + 1.0) + 2.0
+        np.testing.assert_allclose(_gather(b)[:, 1:], expected[:, 1:])
+        for rank, local in enumerate(b):
+            in_halo = local[NUM_OWNED:, 1:], expected[_global_indices(rank)][NUM_OWNED:, 1:]
+            assert np.allclose(*in_halo) == delivers_halo
+        if not delivers_halo:
+            break
 
 
 @pytest.mark.parametrize("auto_optimize", [False, True])

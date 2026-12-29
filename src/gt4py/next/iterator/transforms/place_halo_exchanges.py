@@ -6,13 +6,13 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Place the halo exchanges a field operator needs to compute its outputs on owned points."""
+"""Place the halo exchanges a field operator needs to compute its outputs."""
 
 from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TypeAlias
 
 import numpy as np
@@ -57,12 +57,16 @@ class HaloDescription:
         local_domains: The points stored on this rank, owned or not, for every horizontal dimension.
         rank_dependent_params: The values on this rank of the scalar program parameters that may
             have other values on other ranks, such as the bounds of horizontal domains.
+        output_extents: For every output, with tuples flattened, the chains at whose ends it has to
+            be valid besides the owned points. Empty if this is the case for none. The domain of an
+            output must contain these points. The extents must be the same on all ranks.
     """
 
     is_available: IsAvailable
     owned_domains: Mapping[common.Dimension, domain_utils.SymbolicRange]
     local_domains: Mapping[common.Dimension, domain_utils.SymbolicRange]
     rank_dependent_params: Mapping[str, core_defs.Scalar] = dataclasses.field(default_factory=dict)
+    output_extents: tuple[tuple[Chain, ...], ...] = ()
 
 
 class InfeasibleHaloExchangeError(ValueError):
@@ -157,6 +161,18 @@ def _indices(values: _Values) -> list[int]:
     return sorted(frozenset().union(*utils.flatten_nested_tuple((values,))))
 
 
+def _values_per_field(values: _Values, type_: ts.TypeSpec) -> list[list[int]]:
+    """Return the values each field of a (nested) tuple may evaluate to."""
+    if not isinstance(type_, ts.TupleType):
+        return [_indices(values)]
+    elements = values if isinstance(values, tuple) else (values,) * len(type_.types)
+    return [
+        field
+        for element, t in zip(elements, type_.types, strict=True)
+        for field in _values_per_field(element, t)
+    ]
+
+
 def _chain(
     shift: tuple[
         itir.OffsetLiteral | itir.Literal | itir.CartesianOffset | trace_shifts.Sentinel, ...
@@ -180,11 +196,15 @@ class _Graph:
 
     offset_provider_type: common.OffsetProviderType
     values: list[_Value] = dataclasses.field(default_factory=list)
-    outputs: list[int] = dataclasses.field(default_factory=list)
+    #: The values to compute, with the chains at whose ends they have to be valid.
+    outputs: list[tuple[int, Chain]] = dataclasses.field(default_factory=list)
 
     @classmethod
     def from_program(
-        cls, program: itir.Program, offset_provider_type: common.OffsetProviderType
+        cls,
+        program: itir.Program,
+        offset_provider_type: common.OffsetProviderType,
+        output_extents: Sequence[Sequence[Chain]] = (),
     ) -> _Graph:
         graph = cls(offset_provider_type)
         params = {}
@@ -192,7 +212,23 @@ class _Graph:
             assert isinstance(param.type, ts.TypeSpec)
             params[str(param.id)] = graph._add_input(str(param.id), im.ref(param.id), param.type)
         assert isinstance(program.body[0], itir.SetAt)
-        graph.outputs = _indices(graph._add_expr(program.body[0].expr, params))
+        expr = program.body[0].expr
+        assert isinstance(expr.type, ts.TypeSpec)
+        outputs = _values_per_field(graph._add_expr(expr, params), expr.type)
+        if output_extents and len(output_extents) != len(outputs):
+            raise ValueError(
+                f"Expected the extents of {len(outputs)} outputs, got {len(output_extents)}."
+            )
+        graph.outputs = sorted(
+            {
+                (index, chain)
+                for indices, extent in zip(
+                    outputs, output_extents or [()] * len(outputs), strict=True
+                )
+                for index in indices
+                for chain in ((), *extent)
+            }
+        )
         return graph
 
     def _add(self, value: _Value) -> _Values:
@@ -352,8 +388,8 @@ class _PlacementSearch:
                 requests.append((index, chain))
             return is_requested[index, chain]
 
-        for output in self.graph.outputs:
-            problem.add_constraint({request(output, ()): 1}, 1)
+        for output, chain in self.graph.outputs:
+            problem.add_constraint({request(output, chain): 1}, 1)
         for index, exchanged in is_exchanged.items():
             for source, step in values[index].reads:
                 problem.add_constraint({request(source, step): 1, exchanged: -1}, 0)
@@ -413,8 +449,8 @@ class _PlacementSearch:
         the requested one, that could be exchanged there.
         """
         demands: list[dict[Chain, int]] = [{} for _ in self.graph.values]
-        for output in self.graph.outputs:
-            demands[output][()] = 0
+        for output, chain in self.graph.outputs:
+            demands[output][chain] = 0
         for index in reversed(range(len(self.graph.values))):
             if not demands[index]:
                 continue
@@ -627,7 +663,9 @@ def place_halo_exchanges(
     halo: HaloDescription,
 ) -> itir.Program:
     """
-    Insert the cheapest set of halo exchanges that makes the outputs valid on owned points.
+    Insert the cheapest set of halo exchanges that makes the outputs valid.
+
+    They are valid on owned points and at the ends of the chains in `halo.output_extents`.
 
     With `f` and `g` reading their argument on the neighbors, and only one level of neighbors
     available::
@@ -670,7 +708,7 @@ def place_halo_exchanges(
     Raises:
         InfeasibleHaloExchangeError: If no set of exchanges is sufficient.
         ImportError: If exchanges are needed and `scipy` is not installed.
-        ValueError: If `program` is not a single `SetAt` or already contains halo exchanges, if
+        ValueError: If the number of `halo.output_extents` is wrong, if `program` is not a single `SetAt` or already contains halo exchanges, if
             the condition of an `if_` on fields or a vertical bound depends on a rank-dependent
             parameter, or if the value of such a parameter does not fit its type.
     """
@@ -686,7 +724,7 @@ def place_halo_exchanges(
     # besides the types this ensures that no two expressions are the same object
     program = type_inference.infer(program, offset_provider_type=offset_provider_type)
 
-    graph = _Graph.from_program(program, offset_provider_type)
+    graph = _Graph.from_program(program, offset_provider_type, halo.output_extents)
     extents = _PlacementSearch(graph, _on_whole_chain(halo.is_available)).run()
 
     exchanged = [

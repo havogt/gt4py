@@ -138,18 +138,27 @@ def _normalize(program: itir.Program) -> itir.Program:
     )
 
 
-def _place_unchecked(program: itir.Program, is_available: IsAvailable) -> itir.Program:
+def _place_unchecked(
+    program: itir.Program, is_available: IsAvailable, output_extents: _OutputExtents = ()
+) -> itir.Program:
     return place_halo_exchanges(
         _normalize(program),
         offset_provider_type=OFFSET_PROVIDER_TYPE,
         uids=utils.IDGeneratorPool(),
-        halo=HaloDescription(is_available=is_available, owned_domains={}, local_domains={}),
+        halo=HaloDescription(
+            is_available=is_available,
+            owned_domains={},
+            local_domains={},
+            output_extents=output_extents,
+        ),
     )
 
 
-def _place(program: itir.Program, is_available: IsAvailable) -> itir.Program:
-    result = _place_unchecked(program, is_available)
-    _assert_valid_and_minimal(result, is_available)
+def _place(
+    program: itir.Program, is_available: IsAvailable, output_extents: _OutputExtents = ()
+) -> itir.Program:
+    result = _place_unchecked(program, is_available, output_extents)
+    _assert_valid_and_minimal(result, is_available, output_extents)
     return result
 
 
@@ -167,6 +176,7 @@ def _extent(exchange: itir.FunCall) -> list[Chain]:
 
 _Accesses: TypeAlias = "frozenset[Chain] | tuple[_Accesses, ...]"
 _AccessesBySymbol: TypeAlias = dict[str, _Accesses]
+_OutputExtents: TypeAlias = tuple[tuple[Chain, ...], ...]
 
 
 def _flatten_accesses(accesses: _Accesses) -> frozenset[Chain]:
@@ -305,10 +315,15 @@ def _available_on_whole_chain(is_available: IsAvailable, name: str | None, chain
     )
 
 
-def _violations(program: itir.Program, is_available: IsAvailable) -> list[_Violation]:
+def _violations(
+    program: itir.Program, is_available: IsAvailable, output_extents: _OutputExtents = ()
+) -> list[_Violation]:
     labeler = _LabelExchanges()
     labeled = labeler.visit(program.body[0].expr)
-    accesses = _trace_accesses(labeled, frozenset({()}))
+    demanded_outputs = [frozenset({(), *extent}) for extent in output_extents or [()]]
+    accesses = _trace_accesses(
+        labeled, demanded_outputs[0] if len(demanded_outputs) == 1 else tuple(demanded_outputs)
+    )
     violations = [
         _Violation(str(param.id), chain, "input not available")
         for param in program.params
@@ -388,22 +403,26 @@ def _num_values(exchange: itir.FunCall) -> int:
     return len(arg.args) if cpm.is_call_to(arg, "make_tuple") else 1
 
 
-def _assert_valid_and_minimal(program: itir.Program, is_available: IsAvailable) -> None:
-    assert _violations(program, is_available) == []
+def _assert_valid_and_minimal(
+    program: itir.Program, is_available: IsAvailable, output_extents: _OutputExtents = ()
+) -> None:
+    assert _violations(program, is_available, output_extents) == []
     assert _ids_in_order_of_evaluation(program.body[0].expr) == list(
         range(len(_exchanges(program)))
     )
     program = _split_messages(program)
-    assert _violations(program, is_available) == []
+    assert _violations(program, is_available, output_extents) == []
     for i, exchange in enumerate(_exchanges(program)):
-        assert _violations(_ReplaceExchange(i, None).visit(program), is_available)
+        assert _violations(_ReplaceExchange(i, None).visit(program), is_available, output_extents)
         extent = _extent(exchange)
         for chain in extent:
             others = [c for c in extent if c != chain]
             shortened = [*others, *([chain[:-1]] if len(chain) > 1 else [])]
             for reduced in (others, shortened):
                 if reduced:
-                    assert _violations(_ReplaceExchange(i, reduced).visit(program), is_available)
+                    assert _violations(
+                        _ReplaceExchange(i, reduced).visit(program), is_available, output_extents
+                    )
 
 
 def test_chain_of_stencils() -> None:
@@ -747,6 +766,42 @@ def test_value_in_a_branch_of_concat_where_is_exchanged_together_with_others() -
     )
 
 
+def test_output_in_the_halo() -> None:
+    testee = _program(
+        im.let("c", _stencil(1.0, "C2E")("a"))(im.make_tuple("c", _stencil(2.0, "E2C")("c"))),
+        {"a": EDGE_FIELD},
+        (Cell,),
+        (Edge,),
+    )
+    assert _exchanges(_place(testee, _up_to(2))) == []
+    assert _exchanges(_place(testee, _up_to(2), ((("E2C",),), ()))) == []
+
+    (exchange,) = _exchanges(_place(testee, _up_to(2), ((("C2E", "E2C"),), ())))
+    assert _extent(exchange) == [("C2E", "E2C"), ("E2C",)]
+    assert "1.0" in str(exchange.args[0].fun)
+
+
+def test_unchanged_input_is_exchanged_for_an_output_in_the_halo() -> None:
+    testee = _program(im.ref("a"), {"a": EDGE_FIELD}, (Edge,))
+    assert _exchanges(_place(testee, _up_to(1, a=0))) == []
+    assert _exchanges(_place(testee, _up_to(1), ((("C2E",),),))) == []
+
+    (exchange,) = _exchanges(_place(testee, _up_to(1, a=0), ((("C2E",),),)))
+    assert _extent(exchange) == [("C2E",)]
+
+
+def test_output_outside_of_the_halo_is_infeasible() -> None:
+    testee = _program(_stencil(1.0, None)("a"), {"a": EDGE_FIELD}, (Edge,))
+    with pytest.raises(InfeasibleHaloExchangeError, match=r"\('C2E',\)"):
+        _place(testee, _up_to(0), ((("C2E",),),))
+
+
+def test_number_of_output_extents_is_checked() -> None:
+    testee = _program(im.ref("a"), {"a": EDGE_FIELD}, (Edge,))
+    with pytest.raises(ValueError, match="extents of 1 outputs, got 2"):
+        _place(testee, _up_to(1), ((), ()))
+
+
 def test_infeasible() -> None:
     testee = _program(_stencil(1.0, "C2E")("a"), {"a": EDGE_FIELD}, (Cell,))
     with pytest.raises(InfeasibleHaloExchangeError, match=r"input 'a'.*\('C2E',\)") as exc_info:
@@ -854,6 +909,7 @@ class _RandomCase:
     num_outputs: int = 2
     #: Number of consecutive values on the same dimension, `None` for random dimensions.
     layer_width: int | None = None
+    has_output_extents: bool = False
 
     def __post_init__(self) -> None:
         rng = random.Random(self.seed)
@@ -877,12 +933,28 @@ class _RandomCase:
             self.reads.append(reads)
         last = len(self.dims) - 1
         self.outputs = [last - i for i in range(self.num_outputs)]
+        self.output_extents: _OutputExtents = ()
+        if self.has_output_extents:
+            self.output_extents = tuple(
+                self._random_extent(rng, self.dims[output]) for output in self.outputs
+            )
+
+    def _random_extent(self, rng: random.Random, dim: common.Dimension) -> tuple[Chain, ...]:
+        chains = [(name,) for name, (_, codomain) in OFFSETS.items() if codomain == dim]
+        chains += [
+            (name, *chain)
+            for chain in chains
+            for name, (_, codomain) in OFFSETS.items()
+            if codomain == OFFSETS[chain[0]][0]
+        ]
+        return tuple(rng.sample(chains, rng.choice([0, 1, 1, 2])))
 
     def is_available(self, name: str | None, chain: Chain) -> bool:
         def answer(key: str | None, likelihood: float) -> bool:
             return random.Random(f"{self.seed} {key} {chain}").random() < likelihood
 
-        in_halo = answer(None, {1: 0.95, 2: 0.6}.get(len(chain), 0.2))
+        likelihoods = {1: 0.98, 2: 0.9, 3: 0.7} if self.has_output_extents else {1: 0.95, 2: 0.6}
+        in_halo = answer(None, likelihoods.get(len(chain), 0.2))
         return in_halo and (name is None or answer(name, 0.8))
 
     def _ref(self, value: int, element: int) -> itir.Expr:
@@ -933,8 +1005,10 @@ class _RandomCase:
 
     def _cost(self, exchanged: set[int]) -> tuple[int, int, int] | None:
         needed: list[set[Chain]] = [set() for _ in self.dims]
-        for output in self.outputs:
-            needed[output].add(())
+        for output, extent in zip(
+            self.outputs, self.output_extents or [()] * len(self.outputs), strict=True
+        ):
+            needed[output] |= {(), *extent}
         for i in range(len(self.dims) - 1, -1, -1):
             computed_at = {()} if i in exchanged and needed[i] else needed[i]
             for source, _, step in self.reads[i]:
@@ -953,15 +1027,16 @@ class _RandomCase:
         return sum(self.num_fields[i] for i in exchanged), sum(map(len, extents)), len(extents)
 
 
+@pytest.mark.parametrize("has_output_extents", [False, True])
 @pytest.mark.parametrize("seed", range(NUM_RANDOM_GRAPHS))
-def test_optimal_on_random_graphs(seed: int) -> None:
-    case = _RandomCase(seed)
+def test_optimal_on_random_graphs(seed: int, has_output_extents: bool) -> None:
+    case = _RandomCase(seed, has_output_extents=has_output_extents)
     expected = case.brute_force_cost()
     if expected is None:
         with pytest.raises(InfeasibleHaloExchangeError):
-            _place(case.program(), case.is_available)
+            _place(case.program(), case.is_available, case.output_extents)
         return
-    placed = _place(case.program(), case.is_available)
+    placed = _place(case.program(), case.is_available, case.output_extents)
     exchanges = _exchanges(_split_messages(placed))
     extents = [chain for exchange in exchanges for chain in _extent(exchange)]
     num_fields = sum(len(list(type_info.primitive_constituents(e.type))) for e in exchanges)
@@ -984,8 +1059,12 @@ def test_messages_of_random_graphs(seed: int) -> None:
     assert sorted(map(_num_values, _exchanges(placed))) == case.message_sizes(exchanges)
 
 
-def test_random_graphs_are_not_trivial() -> None:
-    costs = [_RandomCase(seed).brute_force_cost() for seed in range(NUM_RANDOM_GRAPHS)]
+@pytest.mark.parametrize("has_output_extents", [False, True])
+def test_random_graphs_are_not_trivial(has_output_extents: bool) -> None:
+    costs = [
+        _RandomCase(seed, has_output_extents=has_output_extents).brute_force_cost()
+        for seed in range(NUM_RANDOM_GRAPHS)
+    ]
     num_fields = [cost[0] for cost in costs if cost is not None]
     assert costs.count(None) >= 3
     assert all(num_fields.count(n) >= 3 for n in (0, 1, 2))
