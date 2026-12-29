@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import itertools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TypeAlias
 
@@ -59,7 +60,9 @@ class HaloDescription:
             have other values on other ranks, such as the bounds of horizontal domains.
         output_extents: For every output, with tuples flattened, the chains at whose ends it has to
             be valid besides the owned points. Empty if this is the case for none. The domain of an
-            output must contain these points. The extents must be the same on all ranks.
+            output must contain these points, and the conditions of a `concat_where` must select the
+            same branch there as on the rank that owns the point. The extents must be the same on
+            all ranks.
     """
 
     is_available: IsAvailable
@@ -190,6 +193,34 @@ def _chain(
     )
 
 
+def _check_output_extents(
+    output_extents: Sequence[Sequence[Chain]],
+    type_: ts.TypeSpec,
+    offset_provider_type: common.OffsetProviderType,
+) -> None:
+    """Check that there is an extent for each output, with chains that end at its points."""
+    output_types = list(type_info.primitive_constituents(type_))
+    if len(output_extents) != len(output_types):
+        raise ValueError(
+            f"Expected the extents of {len(output_types)} outputs, got {len(output_extents)}."
+        )
+    for i, (extent, output_type) in enumerate(zip(output_extents, output_types, strict=True)):
+        for chain in extent:
+            connectivities = [offset_provider_type.get(name) for name in chain]
+            is_connected = all(
+                isinstance(c, common.NeighborConnectivityType) for c in connectivities
+            ) and all(
+                a.codomain == b.source_dim  # type: ignore[union-attr]  # checked above
+                for a, b in itertools.pairwise(connectivities)
+            )
+            if not (
+                is_connected
+                and chain
+                and connectivities[-1].codomain in type_info.extract_dims(output_type)  # type: ignore[union-attr]  # checked above
+            ):
+                raise ValueError(f"The chain {chain} does not end at points of output {i}.")
+
+
 @dataclasses.dataclass
 class _Graph:
     """Horizontal data flow of a program; every value is listed after the values it reads."""
@@ -214,11 +245,9 @@ class _Graph:
         assert isinstance(program.body[0], itir.SetAt)
         expr = program.body[0].expr
         assert isinstance(expr.type, ts.TypeSpec)
+        if output_extents:
+            _check_output_extents(output_extents, expr.type, offset_provider_type)
         outputs = _values_per_field(graph._add_expr(expr, params), expr.type)
-        if output_extents and len(output_extents) != len(outputs):
-            raise ValueError(
-                f"Expected the extents of {len(outputs)} outputs, got {len(output_extents)}."
-            )
         graph.outputs = sorted(
             {
                 (index, chain)
@@ -708,7 +737,7 @@ def place_halo_exchanges(
     Raises:
         InfeasibleHaloExchangeError: If no set of exchanges is sufficient.
         ImportError: If exchanges are needed and `scipy` is not installed.
-        ValueError: If the number of `halo.output_extents` is wrong, if `program` is not a single `SetAt` or already contains halo exchanges, if
+        ValueError: If `halo.output_extents` do not fit the outputs, if `program` is not a single `SetAt` or already contains halo exchanges, if
             the condition of an `if_` on fields or a vertical bound depends on a rank-dependent
             parameter, or if the value of such a parameter does not fit its type.
     """

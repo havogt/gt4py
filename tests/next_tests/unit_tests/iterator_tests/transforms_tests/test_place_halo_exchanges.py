@@ -802,6 +802,14 @@ def test_number_of_output_extents_is_checked() -> None:
         _place(testee, _up_to(1), ((), ()))
 
 
+@pytest.mark.parametrize("chain", [("E2C",), ("E2C", "E2C"), ("C2E", "V2E"), ("unknown",), ()])
+def test_output_extent_must_end_at_the_output(chain: Chain) -> None:
+    testee = _program(im.ref("a"), {"a": EDGE_FIELD}, (Edge,))
+    _place(testee, _up_to(2), ((("E2C", "C2E"),),))
+    with pytest.raises(ValueError, match="does not end at points of output 0"):
+        _place(testee, _up_to(2), ((chain,),))
+
+
 def test_infeasible() -> None:
     testee = _program(_stencil(1.0, "C2E")("a"), {"a": EDGE_FIELD}, (Cell,))
     with pytest.raises(InfeasibleHaloExchangeError, match=r"input 'a'.*\('C2E',\)") as exc_info:
