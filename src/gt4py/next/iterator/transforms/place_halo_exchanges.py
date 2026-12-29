@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import itertools
 from collections.abc import Callable, Iterable, Mapping
 from typing import TypeAlias
 
@@ -257,18 +256,53 @@ class _Graph:
         raise ValueError(f"Unsupported expression: '{expr}'.")
 
 
-@dataclasses.dataclass(frozen=True)
-class _Demand:
-    """
-    A request for a value at the end of a chain, together with the reads causing it.
+@dataclasses.dataclass
+class _IntegerProgram:
+    """Minimize linear costs of variables between 0 and 1 subject to linear constraints."""
 
-    Attributes:
-        num_candidates: Number of values on the way that can be exchanged instead.
-        reader: The value and the chain it is requested at itself, `None` for an output.
-    """
+    is_integer: list[bool] = dataclasses.field(default_factory=list)
+    constraints: list[tuple[dict[int, int], int]] = dataclasses.field(default_factory=list)
 
-    num_candidates: int
-    reader: tuple[int, Chain] | None
+    def add_variable(self, *, is_integer: bool = False) -> int:
+        self.is_integer.append(is_integer)
+        return len(self.is_integer) - 1
+
+    def add_constraint(self, coefficients: dict[int, int], lower_bound: int) -> None:
+        self.constraints.append((coefficients, lower_bound))
+
+    def minimize(self, cost: Mapping[int, int]) -> int | None:
+        """Return the minimal cost, `None` if the constraints cannot be fulfilled."""
+        try:
+            import scipy.optimize
+            import scipy.sparse
+        except ImportError as error:
+            raise ImportError(
+                "Placing halo exchanges requires 'scipy', e.g. from 'gt4py[standard]'."
+            ) from error
+
+        entries = [(i, j, c) for i, (row, _) in enumerate(self.constraints) for j, c in row.items()]
+        rows, columns, coefficients = zip(*entries)
+        num_variables = len(self.is_integer)
+        cost_vector = np.zeros(num_variables)
+        cost_vector[list(cost.keys())] = list(cost.values())
+        result = scipy.optimize.milp(
+            cost_vector,
+            constraints=scipy.optimize.LinearConstraint(
+                scipy.sparse.csr_array(
+                    (np.asarray(coefficients, dtype=float), (rows, columns)),
+                    shape=(len(self.constraints), num_variables),
+                ),
+                lb=[bound for _, bound in self.constraints],
+            ),
+            bounds=scipy.optimize.Bounds(0, 1),
+            integrality=np.asarray(self.is_integer, dtype=int),
+            options={"mip_rel_gap": 0},
+        )
+        if result.status == 2:  # infeasible
+            return None
+        if result.status != 0:
+            raise RuntimeError(f"Search for halo exchanges failed: {result.message}")
+        return round(result.fun)
 
 
 @dataclasses.dataclass
@@ -276,78 +310,107 @@ class _PlacementSearch:
     """
     Find the cheapest set of values to exchange.
 
-    A request that cannot be served starts at an output or an exchanged value and ends at an input
-    or an exchanged value. It persists as long as no value in between, or the input itself, is
-    exchanged. So every valid set that extends the current one contains one of them, and the
-    branches 'the k-th one is the first on the way that is exchanged' cover all these sets, each
-    once. That value is then exchanged at least on the points the request passes through, which
-    must be available. A set without unserved request is not extended: that only adds fields.
-    The number of fields is increased until a valid set is found.
+    The integer program has a variable for each exchangeable value, which is 1 if the value is
+    exchanged, and one for each value and chain, which is 1 if the value is requested at the end
+    of the chain. A request for a value that is not exchanged causes requests for the values it
+    reads, with longer chains. An exchanged value is computed on owned points, and is available
+    where the points at the end of the chain are in the local halo.
     """
 
     graph: _Graph
     is_available: IsAvailable
-    best: tuple[tuple, dict[int, list[Chain]]] | None = None
-    budget: int = 0
-    budget_exceeded: bool = False
 
     def run(self) -> dict[int, list[Chain]]:
         """Return the extent of each value to exchange."""
-        for self.budget in itertools.count():
-            self.budget_exceeded = False
-            self._extend(frozenset(), frozenset())
-            if self.best is not None:
-                return self.best[1]
-            if not self.budget_exceeded:
-                break
-        unserved = self._unserved(self._demands(frozenset(), frozenset()), frozenset(), frozenset())
-        assert unserved is not None
-        input_name = self.graph.values[unserved[0]].input_name
-        raise InfeasibleHaloExchangeError(input_name, unserved[1])
-
-    def _extend(self, exchanged: frozenset[int], excluded: frozenset[int]) -> None:
-        demands = self._demands(exchanged, excluded)
-        unserved = self._unserved(demands, exchanged, excluded)
-        num_fields = sum(self.graph.values[i].num_fields for i in exchanged)
-        if unserved is None:
-            extents = {i: sorted(chain for chain in demands[i] if chain) for i in sorted(exchanged)}
-            chains = [chain for extent in extents.values() for chain in extent]
-            cost = (
-                num_fields,
-                sum(len(chain) for chain in chains),
-                len(chains),
-                sorted(-i for i in exchanged),
-            )
-            if self.best is None or cost < self.best[0]:
-                self.best = (cost, extents)
-            return
-        for candidate in self._candidates(demands, unserved, exchanged, excluded):
-            if num_fields + self.graph.values[candidate].num_fields <= self.budget:
-                self._extend(exchanged | {candidate}, excluded)
-            else:
-                self.budget_exceeded = True
-            excluded = excluded | {candidate}
-
-    def _is_candidate(
-        self, index: int, chain: Chain, exchanged: frozenset[int], excluded: frozenset[int]
-    ) -> bool:
-        return (
-            self.graph.values[index].is_exchangeable
-            and index not in exchanged
-            and index not in excluded
-            and self._is_reachable(None, chain)
-        )
+        exchanged = self._cheapest_set()
+        if exchanged is None:
+            input_name, chain = self._unserved()
+            raise InfeasibleHaloExchangeError(input_name, chain)
+        demands = self._demands(exchanged)
+        return {i: sorted(chain for chain in demands[i] if chain) for i in sorted(exchanged)}
 
     def _is_reachable(self, name: str | None, chain: Chain) -> bool:
         return not chain or self.is_available(name, chain)
 
-    def _demands(
-        self, exchanged: frozenset[int], excluded: frozenset[int]
-    ) -> list[dict[Chain, _Demand]]:
-        """Collect where each value is requested, keeping the way with the fewest candidates."""
-        demands: list[dict[Chain, _Demand]] = [{} for _ in self.graph.values]
+    def _cheapest_set(self) -> frozenset[int] | None:
+        values = self.graph.values
+        problem = _IntegerProgram()
+        is_exchanged = {
+            i: problem.add_variable(is_integer=True)
+            for i, value in enumerate(values)
+            if value.is_exchangeable
+        }
+        is_requested: dict[tuple[int, Chain], int] = {}
+        requests: list[tuple[int, Chain]] = []
+
+        def request(index: int, chain: Chain) -> int:
+            if (index, chain) not in is_requested:
+                is_requested[index, chain] = problem.add_variable()
+                requests.append((index, chain))
+            return is_requested[index, chain]
+
         for output in self.graph.outputs:
-            demands[output][()] = _Demand(0, None)
+            problem.add_constraint({request(output, ()): 1}, 1)
+        for index, exchanged in is_exchanged.items():
+            for source, step in values[index].reads:
+                problem.add_constraint({request(source, step): 1, exchanged: -1}, 0)
+
+        num_fields = {variable: values[i].num_fields for i, variable in is_exchanged.items()}
+        chain_lengths: dict[int, int] = {}
+        for index, chain in requests:  # grows during the iteration
+            requested = is_requested[index, chain]
+            exchanged_instead = {is_exchanged[index]: 1} if index in is_exchanged else {}
+            reachable = self._is_reachable(None, chain)
+            if exchanged_instead and not reachable:
+                problem.add_constraint({requested: -1, is_exchanged[index]: -1}, -1)
+            elif exchanged_instead and chain:
+                in_extent = problem.add_variable()
+                chain_lengths[in_extent] = len(chain)
+                problem.add_constraint({in_extent: 1, requested: -1, is_exchanged[index]: -1}, -1)
+            if not values[index].reads:
+                if not self._is_reachable(values[index].input_name, chain):
+                    problem.add_constraint({**exchanged_instead, requested: -1}, 0)
+            for source, step in values[index].reads:
+                if step and not reachable:  # no longer chain is available either
+                    problem.add_constraint({**exchanged_instead, requested: -1}, 0)
+                else:
+                    problem.add_constraint(
+                        {request(source, chain + step): 1, **exchanged_instead, requested: -1}, 0
+                    )
+
+        for cost in (num_fields, chain_lengths, dict.fromkeys(chain_lengths, 1)):
+            minimum = problem.minimize(cost)
+            if minimum is None:
+                return None
+            if cost is num_fields:
+                budget = minimum
+            problem.add_constraint({variable: -c for variable, c in cost.items()}, -minimum)
+
+        # Make the set unique by selecting the value closest to the outputs, one after the other.
+        selected: list[int] = []
+        while sum(values[i].num_fields for i in selected) < budget:
+            is_next = {i: problem.add_variable(is_integer=True) for i in is_exchanged}
+            for i, variable in is_next.items():
+                problem.add_constraint({is_exchanged[i]: 1, variable: -1}, 0)
+                if i in selected:
+                    problem.add_constraint({variable: -1}, 0)
+            problem.add_constraint(dict.fromkeys(is_next.values(), -1), -1)
+            minimum = problem.minimize({variable: -i - 1 for i, variable in is_next.items()})
+            assert minimum is not None
+            selected.append(-minimum - 1)
+            problem.add_constraint({is_exchanged[selected[-1]]: 1}, 1)
+        return frozenset(selected)
+
+    def _demands(self, exchanged: frozenset[int]) -> list[dict[Chain, int]]:
+        """
+        Collect where each value is requested.
+
+        The number for each chain is the smallest number of values on a way to the request, without
+        the requested one, that could be exchanged there.
+        """
+        demands: list[dict[Chain, int]] = [{} for _ in self.graph.values]
+        for output in self.graph.outputs:
+            demands[output][()] = 0
         for index in reversed(range(len(self.graph.values))):
             if not demands[index]:
                 continue
@@ -355,53 +418,31 @@ class _PlacementSearch:
                 {(): 0}
                 if index in exchanged
                 else {
-                    chain: demand.num_candidates
-                    + self._is_candidate(index, chain, exchanged, excluded)
-                    for chain, demand in demands[index].items()
+                    chain: number + self._is_candidate(index, chain)
+                    for chain, number in demands[index].items()
                 }
             )
             for source, step in self.graph.values[index].reads:
-                for chain, num_candidates in requests.items():
-                    known = demands[source].get(chain + step)
-                    if known is None or num_candidates < known.num_candidates:
-                        demands[source][chain + step] = _Demand(num_candidates, (index, chain))
+                for chain, number in requests.items():
+                    known = demands[source].get(chain + step, number)
+                    demands[source][chain + step] = min(known, number)
         return demands
 
-    def _unserved(
-        self,
-        demands: list[dict[Chain, _Demand]],
-        exchanged: frozenset[int],
-        excluded: frozenset[int],
-    ) -> tuple[int, Chain] | None:
-        """Return the request with the fewest candidates among those that cannot be served."""
-        unserved = {
-            (index, chain): demand.num_candidates
-            + self._is_candidate(index, chain, exchanged, excluded)
-            for index, value in enumerate(self.graph.values)
-            if index in exchanged or not value.reads
-            for chain, demand in demands[index].items()
-            if not self._is_reachable(None if index in exchanged else value.input_name, chain)
-        }
-        return min(unserved, key=lambda request: unserved[request], default=None)
+    def _is_candidate(self, index: int, chain: Chain) -> bool:
+        return self.graph.values[index].is_exchangeable and self._is_reachable(None, chain)
 
-    def _candidates(
-        self,
-        demands: list[dict[Chain, _Demand]],
-        unserved: tuple[int, Chain],
-        exchanged: frozenset[int],
-        excluded: frozenset[int],
-    ) -> list[int]:
-        """List the candidates of a request, beginning where the request starts."""
-        candidates = []
-        request: tuple[int, Chain] | None = unserved
-        while request is not None:
-            index, chain = request
-            if index in exchanged and request != unserved:
-                break
-            if self._is_candidate(index, chain, exchanged, excluded):
-                candidates.append(index)
-            request = demands[index][chain].reader
-        return candidates[::-1]
+    def _unserved(self) -> tuple[str | None, Chain]:
+        """Return the input and chain of the request that the fewest exchanges could serve."""
+        unserved = {
+            (value.input_name, chain): number + self._is_candidate(index, chain)
+            for index, (value, demands) in enumerate(
+                zip(self.graph.values, self._demands(frozenset()), strict=True)
+            )
+            if not value.reads
+            for chain, number in demands.items()
+            if not self._is_reachable(value.input_name, chain)
+        }
+        return min(unserved, key=lambda request: unserved[request])
 
 
 @dataclasses.dataclass(frozen=True)
