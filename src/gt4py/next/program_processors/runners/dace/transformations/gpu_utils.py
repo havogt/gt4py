@@ -1084,6 +1084,9 @@ def gt_gpu_apply_mempool(sdfg: dace.SDFG) -> None:
     It sets the `pool` flag on all transients allocated in GPU global memory.
     The dace code genarator will handle this flag by calling `cudaMallocAsync`
     and `cudaFreeAsync` in the CUDA code for allocation/release of the buffers.
+    Transients with storage `Default` or `Register` are also marked: if they are
+    inside a kernel and too large for registers, the dace code generator moves them
+    to GPU global memory outside of the kernel and keeps the flag.
 
     Args:
         sdfg: The SDFG that should be processed.
@@ -1091,7 +1094,12 @@ def gt_gpu_apply_mempool(sdfg: dace.SDFG) -> None:
     for _, _, desc in sdfg.arrays_recursive():
         if (
             isinstance(desc, dace.data.Array)
-            and desc.storage == dace.StorageType.GPU_Global
+            and desc.storage
+            in (
+                dace.StorageType.GPU_Global,
+                dace.StorageType.Default,
+                dace.StorageType.Register,
+            )
             and desc.transient
         ):
             desc.pool = True

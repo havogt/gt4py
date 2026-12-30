@@ -414,3 +414,55 @@ def test_set_gpu_properties_in_nested_sdfg():
 
     assert configured == 1
     assert inner_me.map.gpu_block_size == [32, 8, 1]
+
+
+@pytest.mark.parametrize("storage", [dace.StorageType.Default, dace.StorageType.Register])
+def test_mempool_for_column_array_inside_kernel(storage: dace.StorageType):
+    inner = dace.SDFG(util.unique_name("columns"))
+    inner.add_symbol("i", dace.int64)
+    for name in "xy":
+        inner.add_array(
+            name, shape=("n", "k"), dtype=dace.float64, storage=dace.StorageType.GPU_Global
+        )
+    inner.add_transient("t", shape=("k",), dtype=dace.float64, storage=storage)
+    forward = dace.sdfg.state.LoopRegion("forward", "j < k", "j", "j = 0", "j = j + 1")
+    backward = dace.sdfg.state.LoopRegion("backward", "j >= 0", "j", "j = k - 1", "j = j - 1")
+    inner.add_node(forward, is_start_block=True)
+    inner.add_edge(forward, backward, dace.InterstateEdge())
+    for loop, source, target in [(forward, "x[i, j]", "t[j]"), (backward, "t[j]", "y[i, j]")]:
+        loop_state = loop.add_state(is_start_block=True)
+        tasklet = loop_state.add_tasklet("level", {"__in"}, {"__out"}, "__out = __in + 1.0")
+        loop_state.add_edge(
+            loop_state.add_access(source[0]), None, tasklet, "__in", dace.Memlet(source)
+        )
+        loop_state.add_edge(
+            tasklet, "__out", loop_state.add_access(target[0]), None, dace.Memlet(target)
+        )
+
+    sdfg = dace.SDFG(util.unique_name("mempool"))
+    for name in "ab":
+        sdfg.add_array(
+            name, shape=("n", "k"), dtype=dace.float64, storage=dace.StorageType.GPU_Global
+        )
+    state = sdfg.add_state(is_start_block=True)
+    me, mx = state.add_map("cells", {"i": "0:n"}, schedule=dace.ScheduleType.GPU_Device)
+    nsdfg = state.add_nested_sdfg(
+        inner, {"x"}, {"y"}, symbol_mapping={"n": "n", "k": "k", "i": "i"}
+    )
+    state.add_memlet_path(
+        state.add_access("a"), me, nsdfg, dst_conn="x", memlet=dace.Memlet("a[0:n, 0:k]")
+    )
+    state.add_memlet_path(
+        nsdfg, mx, state.add_access("b"), src_conn="y", memlet=dace.Memlet("b[0:n, 0:k]")
+    )
+    sdfg.validate()
+
+    gtx_dace_fieldview_gpu_utils.gt_gpu_apply_mempool(sdfg)
+
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        code = "\n".join(obj.code for obj in sdfg.generate_code())
+    # `dev_X` belongs to the test of the GPU in the initialization code.
+    calls = [line for line in code.splitlines() if "dev_X" not in line]
+    assert sum("cudaMallocAsync(" in line for line in calls) == 1
+    assert sum("cudaFreeAsync(" in line for line in calls) == 1
+    assert not any("cudaMalloc(" in line or "cudaFree(" in line for line in calls)
