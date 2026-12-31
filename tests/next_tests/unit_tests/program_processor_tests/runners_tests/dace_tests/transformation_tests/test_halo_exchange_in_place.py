@@ -460,9 +460,93 @@ def test_non_transient_input_control(input_transient: bool) -> None:
         _assert_unchanged(fixture)
 
 
-def test_non_transient_output_control() -> None:
+def test_non_transient_output(tmp_path) -> None:
     fixture = _make_sdfg(output_transient=False)
+    original = copy.deepcopy(fixture.sdfg)
+    arguments, expected = _one_dimensional_runtime_case()
+    arguments["exchanged"] = np.full(6, -1.0)
+    expected["exchanged"] = expected["result"]
+    assert _apply(fixture) == 1
+
+    (in_edge, out_edge) = fixture.exchange.field_edges(fixture.state)[0]
+    assert in_edge.data.data == out_edge.data.data == "exchanged"
+    _assert_runtime(original, fixture.sdfg, arguments, expected, tmp_path)
+
+
+@pytest.mark.parametrize("kwargs", [{"read_before": True}, {"write_after": True}])
+def test_non_transient_output_legality(kwargs: dict[str, bool]) -> None:
+    fixture = _make_sdfg(output_transient=False, **kwargs)
     assert _apply(fixture) == 0
+    _assert_unchanged(fixture)
+
+
+def _make_partial_output_sdfg(output_transient: bool, other_subset: str) -> _Fixture:
+    """The exchange writes to `exchanged[2 - origin:8 - origin]` of an array with 8 elements."""
+    fixture = _make_sdfg(
+        symbols=("origin", "size", "n"), output_transient=output_transient, output_shape=8
+    )
+    sdfg, state = fixture.sdfg, fixture.state
+    sdfg.arrays["exchanged"].set_shape((dace.symbolic.pystr_to_symbolic("size - origin"),))
+    (out_edge,) = state.in_edges(fixture.output_node)
+    out_edge.data = dace.Memlet("exchanged[2 - origin:8 - origin]")
+    (read_edge,) = fixture.consumer_state.edges()
+    read_edge.data = dace.Memlet("exchanged[2 - origin:8 - origin] -> [0:6]")
+    sdfg.add_array("other_source", (2,), dace.float64)
+    state.add_nedge(
+        state.add_access("other_source"),
+        fixture.output_node,
+        dace.Memlet(f"other_source[0:2] -> [{other_subset}]"),
+    )
+    sdfg.add_array("same_state_result", (8,), dace.float64)
+    state.add_nedge(
+        fixture.output_node,
+        state.add_access("same_state_result"),
+        dace.Memlet("exchanged[-origin:8 - origin] -> [0:8]"),
+    )
+    sdfg.validate()
+    return fixture
+
+
+@pytest.mark.parametrize("output_transient", [False, True])
+def test_disjoint_writer_of_output_access(output_transient: bool, tmp_path) -> None:
+    fixture = _make_partial_output_sdfg(output_transient, "-origin:2 - origin")
+    original = copy.deepcopy(fixture.sdfg)
+    arguments, expected = _one_dimensional_runtime_case()
+    arguments |= {
+        "other_source": np.array([-3.0, -4.0]),
+        "same_state_result": np.zeros(8),
+        "origin": np.int64(-1),
+        "size": np.int64(8),
+        "n": np.int64(0),
+    }
+    if not output_transient:
+        arguments["exchanged"] = np.zeros(9)
+        expected["exchanged"] = np.array([0.0, -3.0, -4.0, *expected["result"]])
+    expected["same_state_result"] = np.array([-3.0, -4.0, *expected["result"]])
+    assert _apply(fixture) == 1
+
+    (in_edge, _) = fixture.exchange.field_edges(fixture.state)[0]
+    assert str(in_edge.data.src_subset) == "3 - origin:7 - origin"
+    _assert_runtime(original, fixture.sdfg, arguments, expected, tmp_path)
+
+
+@pytest.mark.parametrize("other_subset", ["1 - origin:3 - origin", "n:n + 2"])
+def test_overlapping_writer_of_output_access(other_subset: str) -> None:
+    fixture = _make_partial_output_sdfg(False, other_subset)
+    assert _apply(fixture) == 0
+    _assert_unchanged(fixture)
+
+
+def test_producer_reads_other_part_of_output() -> None:
+    fixture = _make_partial_output_sdfg(False, "-origin:2 - origin")
+    state = fixture.state
+    state.remove_edge(fixture.producer_edges[0])
+    state.add_nedge(
+        state.add_access("exchanged"),
+        fixture.input_node,
+        dace.Memlet("exchanged[-origin] -> [0]"),
+    )
+    assert gtx_transformations.gt_exchange_halo_in_place(fixture.sdfg, validate=False) == 0
     _assert_unchanged(fixture)
 
 
@@ -545,6 +629,55 @@ def test_unsupported_producer() -> None:
     )
     assert gtx_transformations.gt_exchange_halo_in_place(fixture.sdfg, validate=False) == 0
     _assert_unchanged(fixture)
+
+
+def test_chained_exchanges() -> None:
+    fixture = _make_sdfg()
+    sdfg, state = fixture.sdfg, fixture.state
+    sdfg.add_array("second", (6,), dace.float64, transient=True)
+    second = library_nodes.HaloExchange(
+        "second_exchange", 1, extent=[["C2E"]], dims=[["Cell"]], owned_offsets=[(0,)]
+    )
+    state.add_node(second)
+    state.add_edge(
+        fixture.output_node, None, second, second.input_conn(0), dace.Memlet("exchanged[0:6]")
+    )
+    state.add_edge(
+        second, second.output_conn(0), state.add_access("second"), None, dace.Memlet("second[0:6]")
+    )
+    (read_edge,) = fixture.consumer_state.edges()
+    read_edge.src.data = "second"
+    read_edge.data = dace.Memlet("second[0:6]")
+    sdfg.validate()
+    assert _apply(fixture) == 1
+    assert {"exchanged", "second"} <= sdfg.arrays.keys()
+
+
+def test_offset_named_like_map_parameter() -> None:
+    fixture = _make_sdfg(symbols=("i",))
+    fixture.exchange.owned_offsets = (dace.symbolic.pystr_to_symbolic("i"),)
+    assert _apply(fixture) == 0
+    _assert_unchanged(fixture)
+
+
+@pytest.mark.parametrize("output_transient", [False, True])
+def test_nested_sdfg(output_transient: bool) -> None:
+    fixture = _make_sdfg(output_transient=output_transient)
+    nested = fixture.sdfg
+    sdfg = dace.SDFG("outer")
+    library_nodes.add_halo_exchange_function(sdfg)
+    state = sdfg.add_state()
+    outputs = {"result"} if output_transient else {"result", "exchanged"}
+    node = state.add_nested_sdfg(nested, {"source"}, outputs)
+    for name in ("source", *sorted(outputs)):
+        sdfg.add_array(name, nested.arrays[name].shape, dace.float64)
+        memlet = sdfg.make_array_memlet(name)
+        if name == "source":
+            state.add_edge(state.add_access(name), None, node, name, memlet)
+        else:
+            state.add_edge(node, name, state.add_access(name), None, memlet)
+    sdfg.validate()
+    assert gtx_transformations.gt_exchange_halo_in_place(sdfg) == int(output_transient)
 
 
 def test_symbolic_offset() -> None:

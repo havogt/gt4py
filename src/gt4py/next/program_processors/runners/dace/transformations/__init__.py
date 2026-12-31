@@ -91,6 +91,7 @@ from .strides import (
 from .trivial_map_dimension_folding import TrivialMapDimensionFolding
 from .utils import gt_configure_transient_lifetime
 from .write_back_buffer_elimination import GT4PyWriteBackBufferElimination
+from .write_to_output import gt_write_to_output
 
 
 __all__ = [
@@ -160,6 +161,7 @@ __all__ = [
     "gt_split_access_nodes",
     "gt_substitute_compiletime_symbols",
     "gt_vertical_map_split_fusion",
+    "gt_write_to_output",
     "inline_dataflow_into_map",
     "splitting_tools",
 ]
