@@ -883,3 +883,109 @@ def test_global_read_up_and_downstream_of_messenger():
     g = g_orig.copy()
     sdfg(g=g)
     assert np.allclose(g, g_orig + 1.0)
+
+
+def _add_map(
+    state: dace.SDFGState,
+    label: str,
+    src: dace_nodes.AccessNode,
+    dst: dace_nodes.AccessNode,
+    src_offset: int = 0,
+    dst_offset: int = 0,
+) -> None:
+    state.add_mapped_tasklet(
+        label,
+        map_ranges={"__i": "0:10"},
+        inputs={"__in": dace.Memlet(f"{src.data}[__i + {src_offset}]")},
+        code="__out = __in + 1.",
+        outputs={"__out": dace.Memlet(f"{dst.data}[__i + {dst_offset}]")},
+        input_nodes={src.data: src},
+        output_nodes={dst.data: dst},
+        external_edges=True,
+    )
+
+
+def _make_two_state_sdfg_with_global_arrays() -> tuple[dace.SDFG, dace.SDFGState, dace.SDFGState]:
+    sdfg = dace.SDFG(util.unique_name("global_arrays"))
+    state1 = sdfg.add_state(is_start_block=True)
+    state2 = sdfg.add_state_after(state1)
+    for name in ["a", "b", "c"]:
+        sdfg.add_array(name, shape=(20,), dtype=dace.float64, transient=False)
+    return sdfg, state1, state2
+
+
+def _apply_state_fusion(sdfg: dace.SDFG) -> int:
+    sdfg.validate()
+    return sdfg.apply_transformations_repeated(
+        gtx_transformations.GT4PyStateFusion, validate=True, validate_all=True
+    )
+
+
+@pytest.mark.parametrize("last_node_first", [False, True])
+def test_global_written_twice_in_first_state(last_node_first: bool) -> None:
+    sdfg, state1, state2 = _make_two_state_sdfg_with_global_arrays()
+    if last_node_first:
+        last, first = state1.add_access("a"), state1.add_access("a")
+    else:
+        first, last = state1.add_access("a"), state1.add_access("a")
+    _add_map(state1, "first", state1.add_access("b"), first)
+    _add_map(state1, "last", first, last)
+    _add_map(state2, "reader", state2.add_access("a"), state2.add_access("c"))
+
+    assert _apply_state_fusion(sdfg) == 1
+    (result,) = [node for node in state1.data_nodes() if node.data == "c"]
+    (map_exit,) = state1.predecessors(result)
+    (source,) = state1.predecessors(state1.entry_node(map_exit))
+    assert source is last
+
+
+def _make_global_written_in_two_parts() -> tuple[
+    dace.SDFG, dace.SDFGState, dace.SDFGState, list[dace_nodes.AccessNode]
+]:
+    """One map writes the two halves of `a` through two different nodes."""
+    sdfg, state1, state2 = _make_two_state_sdfg_with_global_arrays()
+    parts = [state1.add_access("a"), state1.add_access("a")]
+    b = state1.add_access("b")
+    entry, map_exit = state1.add_map("writer", {"__i": "0:10"})
+    tasklet = state1.add_tasklet("write", {"__in"}, {"__out0", "__out1"}, "__out0 = __out1 = __in")
+    state1.add_memlet_path(b, entry, tasklet, dst_conn="__in", memlet=dace.Memlet("b[__i]"))
+    for i, part in enumerate(parts):
+        state1.add_edge(
+            tasklet, f"__out{i}", map_exit, f"IN_{i}", dace.Memlet(f"a[__i + {10 * i}]")
+        )
+        state1.add_edge(map_exit, f"OUT_{i}", part, None, dace.Memlet(f"a[{10 * i}:{10 * i + 10}]"))
+        map_exit.add_in_connector(f"IN_{i}")
+        map_exit.add_out_connector(f"OUT_{i}")
+    return sdfg, state1, state2, parts
+
+
+@pytest.mark.parametrize("part", [0, 1])
+def test_reader_of_one_part(part: int) -> None:
+    sdfg, state1, state2, parts = _make_global_written_in_two_parts()
+    reader = state2.add_access("c")
+    _add_map(state2, "reader", state2.add_access("a"), reader, src_offset=10 * part)
+
+    assert _apply_state_fusion(sdfg) == 1
+    assert state1.out_degree(parts[part]) == 1
+    assert state1.out_degree(parts[1 - part]) == 0
+
+
+def test_reader_of_two_parts() -> None:
+    sdfg, _, state2, _ = _make_global_written_in_two_parts()
+    _add_map(state2, "reader", state2.add_access("a"), state2.add_access("c"), src_offset=5)
+    assert _apply_state_fusion(sdfg) == 0
+
+
+@pytest.mark.parametrize("offset", [5, 10])
+def test_global_overwritten_in_second_state(offset: int) -> None:
+    sdfg, state1, state2 = _make_two_state_sdfg_with_global_arrays()
+    _add_map(state1, "first", state1.add_access("b"), state1.add_access("a"))
+    _add_map(state2, "second", state2.add_access("c"), state2.add_access("a"), dst_offset=offset)
+    assert _apply_state_fusion(sdfg) == int(offset == 10)
+
+
+def test_global_read_in_first_and_written_in_second_state() -> None:
+    sdfg, state1, state2 = _make_two_state_sdfg_with_global_arrays()
+    _add_map(state1, "reader", state1.add_access("a"), state1.add_access("b"))
+    _add_map(state2, "writer", state2.add_access("c"), state2.add_access("a"))
+    assert _apply_state_fusion(sdfg) == 0

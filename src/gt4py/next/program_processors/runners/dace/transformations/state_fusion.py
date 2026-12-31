@@ -6,12 +6,14 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import dataclasses
 import warnings
 from typing import Any
 
 import dace
-from dace import transformation as dace_transformation
-from dace.sdfg import nodes as dace_nodes, utils as dace_sdutils
+import networkx as nx
+from dace import subsets as dace_sbs, transformation as dace_transformation
+from dace.sdfg import graph as dace_graph, nodes as dace_nodes, utils as dace_sdutils
 from ordered_set import OrderedSet
 
 from gt4py.next.program_processors.runners.dace import library_nodes as gtx_library_nodes
@@ -27,6 +29,53 @@ try:
     explicit_cf_compatible = dace_transformation.explicit_cf_compatible
 except AttributeError:
     explicit_cf_compatible = lambda x: x  # noqa: E731 [lambda-assignment]
+
+
+def _find_halo_exchanges(state: dace.SDFGState) -> list[dace_nodes.Node]:
+    """Returns all nodes that perform halo exchanges in the order of their execution."""
+    return [
+        node
+        for node in dace_sdutils.dfs_topological_sort(state)
+        if isinstance(node, gtx_library_nodes.HaloExchange)
+        or (
+            isinstance(node, dace_nodes.NestedSDFG)
+            and gtx_library_nodes.HALO_EXCHANGE_FUNCTION in node.symbol_mapping
+        )
+    ]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Access:
+    data: str
+    is_write: bool
+    subset: dace_sbs.Subset | None
+    edge: dace_graph.MultiConnectorEdge
+
+
+def _find_accesses(state: dace.SDFGState) -> list[_Access]:
+    """Returns all reads and writes of AccessNodes that are not inside of a scope."""
+    scope_dict = state.scope_dict()
+    accesses: list[_Access] = []
+    for node in state.data_nodes():
+        if scope_dict[node] is not None:
+            continue
+        for edge in state.in_edges(node):
+            if not edge.data.is_empty():
+                subset = edge.data.get_dst_subset(edge, state)
+                accesses.append(_Access(node.data, True, subset, edge))
+        for edge in state.out_edges(node):
+            if not edge.data.is_empty():
+                subset = edge.data.get_src_subset(edge, state)
+                accesses.append(_Access(node.data, False, subset, edge))
+    return accesses
+
+
+def _may_overlap(first: dace_sbs.Subset | None, second: dace_sbs.Subset | None) -> bool:
+    return first is None or second is None or dace_sbs.intersects(first, second) is not False
+
+
+def _is_view(node: dace_nodes.Node, sdfg: dace.SDFG) -> bool:
+    return isinstance(node, dace_nodes.AccessNode) and gtx_transformation_utils.is_view(node, sdfg)
 
 
 @explicit_cf_compatible
@@ -45,6 +94,8 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
         reads and writes to the same data in the second state the transformation
         does not apply.
     - No read writes conflicts are created.
+    - All accesses that might refer to the same elements, at least one of them a write,
+        are still executed in the same order.
 
     The order of the halo exchanges in the two states is preserved by an empty Memlet.
 
@@ -126,6 +177,8 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
         if self._check_for_read_write_dependencies(sdfg):
             return True
         if self._check_for_wcr_conflicts(sdfg):
+            return True
+        if self._check_for_unordered_accesses(sdfg):
             return True
         return False
 
@@ -438,6 +491,106 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
 
         return False
 
+    def _find_merged_nodes(self) -> dict[dace_nodes.AccessNode, dace_nodes.AccessNode]:
+        """Maps source nodes of the second state to the node of the first state that replaces them.
+
+        If the data is written in the first state then the node is replaced by the last
+        one, in topological order, whose incoming data it might read. Otherwise it is
+        replaced by a node that reads the same data.
+        """
+        first_state: dace.SDFGState = self.first_state
+        second_state: dace.SDFGState = self.second_state
+        first_scope_dict = first_state.scope_dict()
+        second_scope_dict = second_state.scope_dict()
+
+        written_nodes: dict[str, list[dace_nodes.AccessNode]] = {}
+        for node in dace_sdutils.dfs_topological_sort(first_state):
+            if (
+                isinstance(node, dace_nodes.AccessNode)
+                and first_scope_dict[node] is None
+                and first_state.in_degree(node) != 0
+            ):
+                written_nodes.setdefault(node.data, []).append(node)
+        read_nodes: dict[str, dace_nodes.AccessNode] = {}
+        for node in first_state.data_nodes():
+            if first_state.in_degree(node) == 0 and first_state.out_degree(node) != 0:
+                read_nodes.setdefault(node.data, node)
+
+        # Note that it is possible, although not fully compliant to ADR-18, that there are
+        #  multiple AccessNodes referring to the same data.
+        merged_nodes: dict[dace_nodes.AccessNode, dace_nodes.AccessNode] = {}
+        for node in second_state.data_nodes():
+            if second_scope_dict[node] is not None or second_state.in_degree(node) != 0:
+                continue
+            if node.data in written_nodes:
+                candidates = written_nodes[node.data]
+                overlapping = [
+                    candidate
+                    for candidate in candidates
+                    if any(
+                        _may_overlap(
+                            write_edge.data.get_dst_subset(write_edge, first_state),
+                            read_edge.data.get_src_subset(read_edge, second_state),
+                        )
+                        for write_edge in first_state.in_edges(candidate)
+                        for read_edge in second_state.out_edges(node)
+                    )
+                ]
+                merged_nodes[node] = (overlapping or candidates)[-1]
+            elif node.data in read_nodes:
+                merged_nodes[node] = read_nodes[node.data]
+        return merged_nodes
+
+    def _check_for_unordered_accesses(self, sdfg: dace.SDFG) -> bool:
+        """Checks if the fused state would not order two conflicting accesses.
+
+        Two accesses are in conflict if they might refer to the same elements and at least
+        one of them is a write. The dataflow of the fused state must ensure that the access
+        of the first state is completed before the one of the second state starts.
+        """
+        first_state: dace.SDFGState = self.first_state
+        second_state: dace.SDFGState = self.second_state
+
+        merged_nodes = self._find_merged_nodes()
+        fused_graph = nx.DiGraph((edge.src, edge.dst) for edge in first_state.edges())
+        fused_graph.add_edges_from(
+            (merged_nodes.get(edge.src, edge.src), edge.dst) for edge in second_state.edges()
+        )
+        first_exchanges = _find_halo_exchanges(first_state)
+        second_exchanges = _find_halo_exchanges(second_state)
+        if first_exchanges and second_exchanges:
+            fused_graph.add_edge(first_exchanges[-1], second_exchanges[0])
+
+        first_accesses: dict[str, list[_Access]] = {}
+        for access in _find_accesses(first_state):
+            first_accesses.setdefault(access.data, []).append(access)
+
+        reachable_nodes: dict[dace_nodes.Node, set[dace_nodes.Node]] = {}
+        for second in _find_accesses(second_state):
+            # A copy starts as soon as its source is available.
+            if second.is_write or isinstance(second.edge.dst, dace_nodes.AccessNode):
+                start = merged_nodes.get(second.edge.src, second.edge.src)
+            else:
+                start = second.edge.dst
+            for first in first_accesses.get(second.data, []):
+                if not (first.is_write or second.is_write):
+                    continue
+                end = first.edge.dst
+                if end is start and not _is_view(end, sdfg):
+                    continue
+                if not _may_overlap(first.subset, second.subset):
+                    continue
+                # The data is accessed at the other side of the view.
+                if (not first.is_write and _is_view(first.edge.dst, sdfg)) or (
+                    second.is_write and _is_view(second.edge.src, sdfg)
+                ):
+                    return True
+                if end not in reachable_nodes:
+                    reachable_nodes[end] = nx.descendants(fused_graph, end)
+                if start not in reachable_nodes[end]:
+                    return True
+        return False
+
     def _move_nodes(self, sdfg: dace.SDFG) -> None:
         """Moves the nodes from the second state to the first state.
 
@@ -455,60 +608,10 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
         assert isinstance(first_state, dace.SDFGState)
         assert isinstance(second_state, dace.SDFGState)
 
-        first_scope_dict = first_state.scope_dict()
-        second_scope_dict = second_state.scope_dict()
-
         # Must be computed before the nodes are moved.
-        first_exchanges, second_exchanges = (
-            [
-                node
-                for node in dace_sdutils.dfs_topological_sort(state)
-                if isinstance(node, gtx_library_nodes.HaloExchange)
-                or (
-                    isinstance(node, dace_nodes.NestedSDFG)
-                    and gtx_library_nodes.HALO_EXCHANGE_FUNCTION in node.symbol_mapping
-                )
-            ]
-            for state in (first_state, second_state)
-        )
-
-        # We have to preserve the order this means that every node from the second
-        #  state, must merge with the corresponding node from the first state.
-        #  These are all nodes that have a non zero input degree. For convenience,
-        #  we also add all other data that is read, except if it is not written
-        # TODO(phimuell): In case of global data it might be possible that there are
-        #   multiple AccessNodes that writes to the data. We currently ignore that case.
-        data_producers: dict[str, dace_nodes.AccessNode] = {
-            dnode.data: dnode
-            for dnode in first_state.data_nodes()
-            if (first_scope_dict[dnode] is None and first_state.in_degree(dnode) != 0)
-        }
-
-        # Now add everything that is read too, if it is not already present.
-        for dnode in first_state.data_nodes():
-            if not (first_state.in_degree(dnode) == 0 and first_state.out_degree(dnode) != 0):
-                continue
-            if dnode.data in data_producers:
-                assert not dnode.desc(sdfg).transient
-                continue
-            data_producers[dnode.data] = dnode
-
-        # Now we will look for all data consumers, i.e. nodes that are reading data
-        #  from the first state. These are all AccessNodes that have a zero indegree
-        #  and that are listed in `data_producers`. Note that these nodes might have
-        #  to be replaced with the nodes from the first state.
-        #  Note we can not use a `dict` here because it is possible, although not
-        #  fully compliant to ADR-18 though, that there are multiple AccessNodes
-        #  referring to the same data.
-        data_consumers: list[dace_nodes.AccessNode] = [
-            dnode
-            for dnode in second_state.data_nodes()
-            if (
-                second_scope_dict[dnode] is None
-                and second_state.in_degree(dnode) == 0
-                and dnode.data in data_producers
-            )
-        ]
+        merged_nodes = self._find_merged_nodes()
+        first_exchanges = _find_halo_exchanges(first_state)
+        second_exchanges = _find_halo_exchanges(second_state)
 
         # Move the nodes and edges into from the second into the first state. However
         #  they are still part of the second state, this will be handled afterwards.
@@ -528,9 +631,7 @@ class GT4PyStateFusion(dace_transformation.MultiStateTransformation):
         #  AccessNode that was defined in the first state. If there were multiple
         #  AccessNodes in the second state, that refer to the same data, they are
         #  all merged.
-        for data_consumer in data_consumers:
-            data_producer: dace_nodes.AccessNode = data_producers[data_consumer.data]
-
+        for data_consumer, data_producer in merged_nodes.items():
             # Now modify the edge, there is no other modification needed.
             for old_edge in first_state.out_edges(data_consumer):
                 first_state.add_edge(
