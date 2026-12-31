@@ -662,6 +662,98 @@ def test_steps_in_a_row_on_simulated_ranks(
             break
 
 
+def test_static_output_domain_widening_writes_valid_halo_points(tmp_path) -> None:
+    rank = 0
+    halo = dataclasses.replace(
+        _halo(), is_available=lambda name, chain: len(chain) <= 2, rank_dependent_params={}
+    )
+    expr = im.let("v", _to_edges("b"))(im.make_tuple("v", _to_cells("v")))
+    output_types = ts.TupleType(types=[EDGE_FIELD, CELL_FIELD])
+    program = itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[im.sym("b", CELL_FIELD), im.sym("out", output_types)],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=expr,
+                domain=im.make_tuple(
+                    im.domain(UNSTRUCTURED, {Edge: (0, NUM_OWNED), K: (1, NUM_LEVELS)}),
+                    im.domain(UNSTRUCTURED, {Cell: (0, NUM_OWNED), K: (1, NUM_LEVELS)}),
+                ),
+                target=im.ref("out"),
+            )
+        ],
+    )
+
+    def descriptor(dim: common.Dimension) -> arguments.FieldDomainDescriptor:
+        return arguments.FieldDomainDescriptor(
+            common.Domain(
+                dims=(dim, K),
+                ranges=(common.UnitRange(0, NUM_OWNED + 2), common.UnitRange(0, NUM_LEVELS)),
+            )
+        )
+
+    offset_provider = _offset_provider(rank)
+    compilable = workflow.ConcreteArtifact(
+        data=program,
+        args=arguments.CompileTimeArgs(
+            args=tuple(param.type for param in program.params),
+            kwargs={},
+            offset_provider=offset_provider,
+            argument_descriptor_contexts={
+                arguments.FieldDomainDescriptor: {
+                    "b": descriptor(Cell),
+                    "out": (descriptor(Edge), descriptor(Cell)),
+                }
+            },
+        ),
+    )
+    translator = DaCeTranslator(
+        device_type=core_defs.DeviceType.CPU,
+        auto_optimize=False,
+        auto_optimize_args={},
+        async_sdfg_call=False,
+        use_metrics=False,
+        halo=halo,
+    )
+    sdfg = dace.SDFG.from_json(translator(compilable).source_code)
+    compiled = _compile(sdfg, tmp_path)
+
+    expected = np.random.default_rng(42).random((NUM_POINTS, NUM_LEVELS))
+    indices = _global_indices(rank)
+    b = expected[indices]
+    out_edges = np.full((NUM_OWNED + 2, NUM_LEVELS), np.nan)
+    out_cells = np.full_like(out_edges, np.nan)
+    args = {
+        **_field_args("b", Cell, b),
+        **_field_args("out_0", Edge, out_edges),
+        **_field_args("out_1", Cell, out_cells),
+    }
+    for name, connectivity in offset_provider.items():
+        table = connectivity.ndarray.copy()
+        identifier = sdfg_args.connectivity_identifier(name)
+        args |= {
+            identifier: table,
+            f"__{identifier}_source_size": table.shape[0],
+            f"__{identifier}_source_stride": table.shape[1],
+            f"__{identifier}_neighbor_stride": 1,
+        }
+    names = sdfg.arglist()
+    compiled(**{name: arg for name, arg in args.items() if name in names})
+
+    expected_edges = _edges(expected)
+    expected_cells = _cells(expected_edges)
+    np.testing.assert_allclose(
+        out_edges[: NUM_OWNED + 1, 1:], expected_edges[indices][: NUM_OWNED + 1, 1:]
+    )
+    np.testing.assert_allclose(out_cells[:NUM_OWNED, 1:], expected_cells[indices][:NUM_OWNED, 1:])
+    assert np.isnan(out_edges[NUM_OWNED + 1 :]).all()
+    assert np.isnan(out_edges[:, 0]).all()
+    assert np.isnan(out_cells[NUM_OWNED:]).all()
+    assert np.isnan(out_cells[:, 0]).all()
+
+
 @pytest.mark.parametrize("auto_optimize", [False, True])
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_run_on_simulated_ranks(name: str, auto_optimize: bool, tmp_path) -> None:

@@ -362,6 +362,62 @@ def test_dynamic_vertical_shift_with_exchange_survives_fieldview() -> None:
     assert _extent(exchange) == [("C2E",)]
 
 
+def test_fieldview_widens_output_domain_to_existing_computation() -> None:
+    output_types = ts.TupleType(types=[EDGE_FIELD, CELL_FIELD])
+    consumer = im.as_fieldop(
+        im.lambda_("x")(
+            im.plus(im.deref(im.shift("C2E", 0)("x")), im.deref(im.shift("C2E", 1)("x")))
+        )
+    )
+    testee = itir.Program(
+        id="testee",
+        function_definitions=[],
+        params=[im.sym("a", EDGE_FIELD), im.sym("out", output_types)],
+        declarations=[],
+        body=[
+            itir.SetAt(
+                expr=im.let("v", _stencil(1.0, None)("a"))(im.make_tuple("v", consumer("v"))),
+                domain=im.make_tuple(
+                    im.domain(common.GridType.UNSTRUCTURED, {Edge: (0, 4)}),
+                    im.domain(common.GridType.UNSTRUCTURED, {Cell: (0, 4)}),
+                ),
+                target=im.ref("out"),
+            )
+        ],
+    )
+    output_domains = (
+        (
+            common.Domain(dims=(Edge,), ranges=(common.UnitRange(0, 7),)),
+            common.Domain(dims=(Cell,), ranges=(common.UnitRange(0, 6),)),
+        ),
+    )
+
+    baseline = pass_manager.apply_fieldview_transforms(
+        testee.copy(update={}), offset_provider=OFFSET_PROVIDER, halo=_halo()
+    )
+    result = pass_manager.apply_fieldview_transforms(
+        testee.copy(update={}),
+        offset_provider=OFFSET_PROVIDER,
+        halo=_halo(),
+        output_domains=output_domains,
+    )
+
+    def output_ranges(program: itir.Program) -> list[dict[common.Dimension, tuple[int, int]]]:
+        (stmt,) = program.body
+        assert isinstance(stmt, itir.SetAt)
+        return [
+            {
+                dim: (int(range_.start.value), int(range_.stop.value))
+                for dim, range_ in domain_utils.SymbolicDomain.from_expr(domain).ranges.items()
+            }
+            for domain in stmt.domain.args
+        ]
+
+    assert output_ranges(baseline) == [{Edge: (0, 4)}, {Cell: (0, 4)}]
+    assert output_ranges(result) == [{Edge: (0, 5)}, {Cell: (0, 4)}]
+    assert _exchange_signatures(result) == _exchange_signatures(baseline)
+
+
 @pytest.mark.parametrize("extract_temporaries", [False, True])
 def test_value_only_read_by_exchanges(extract_temporaries: bool) -> None:
     def neighbors_of_neighbors(constant: float) -> itir.Expr:

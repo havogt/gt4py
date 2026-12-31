@@ -23,8 +23,9 @@ from gt4py.next.iterator.transforms import (
     place_halo_exchanges,
     scan_fusion as gtx_scan_fusion,
     unread_halo_exchanges,
+    widen_output_domains,
 )
-from gt4py.next.otf import artifacts, stages, workflow
+from gt4py.next.otf import arguments, artifacts, stages, workflow
 from gt4py.next.otf.binding import interface
 from gt4py.next.program_processors.runners.dace import (
     library_nodes as gtx_library_nodes,
@@ -49,6 +50,45 @@ def _field_params(ir: itir.Program) -> list[tuple[str, ts.FieldType]]:
             (str(sym.id), sym.type) for sym in psymbols if isinstance(sym.type, ts.FieldType)
         )
     return field_params
+
+
+def _descriptor_domain(descriptor: object) -> widen_output_domains.OutputDomain:
+    if isinstance(descriptor, tuple):
+        return tuple(_descriptor_domain(element) for element in descriptor)
+    if isinstance(descriptor, arguments.FieldDomainDescriptor):
+        return descriptor.domain
+    return None
+
+
+def _target_descriptor(
+    target: itir.Expr, context: arguments.ArgStaticDescriptorsContext
+) -> widen_output_domains.OutputDomain:
+    if isinstance(target, itir.SymRef):
+        return _descriptor_domain(context.get(str(target.id)))
+    if cpm.is_call_to(target, "make_tuple"):
+        return tuple(_target_descriptor(arg, context) for arg in target.args)
+    if cpm.is_call_to(target, "tuple_get"):
+        index, tuple_expr = target.args
+        descriptor = _target_descriptor(tuple_expr, context)
+        if (
+            isinstance(index, itir.Literal)
+            and isinstance(descriptor, tuple)
+            and 0 <= int(index.value) < len(descriptor)
+        ):
+            return descriptor[int(index.value)]
+    return None
+
+
+def _output_domains(
+    program: itir.Program,
+    context: arguments.ArgStaticDescriptorsContext | None,
+) -> tuple[widen_output_domains.OutputDomain, ...] | None:
+    if not context:
+        return None
+    return tuple(
+        _target_descriptor(stmt.target, context)
+        for stmt in program.pre_walk_values().if_isinstance(itir.SetAt)
+    )
 
 
 def find_constant_symbols(
@@ -415,6 +455,7 @@ def _preprocess_program(
     scan_fusion_scope: Literal["immediate", "field_operator"],
     use_max_domain_range_on_unstructured_shift: bool | None,
     halo: place_halo_exchanges.HaloDescription | None = None,
+    output_domains: tuple[widen_output_domains.OutputDomain, ...] | None = None,
 ) -> itir.Program:
     """
     Prepare scan producers and normalize field expressions before lowering.
@@ -440,6 +481,7 @@ def _preprocess_program(
         offset_provider=offset_provider,
         use_max_domain_range_on_unstructured_shift=use_max_domain_range_on_unstructured_shift,
         halo=halo,
+        output_domains=output_domains,
     )
 
     if fuse_scan_inputs:
@@ -452,6 +494,7 @@ def _preprocess_program(
                 offset_provider=offset_provider,
                 use_max_domain_range_on_unstructured_shift=use_max_domain_range_on_unstructured_shift,
                 halo=halo,
+                output_domains=output_domains,
             )
 
     return ir
@@ -552,6 +595,7 @@ class DaCeTranslator(
         ir: itir.Program,
         offset_provider: common.OffsetProvider,
         halo: place_halo_exchanges.HaloDescription | None = None,
+        output_domains: tuple[widen_output_domains.OutputDomain, ...] | None = None,
     ) -> dace.SDFG:
         offset_provider_type = common.offset_provider_to_type(offset_provider)
         on_gpu = self.device_type != core_defs.DeviceType.CPU
@@ -571,6 +615,7 @@ class DaCeTranslator(
             scan_fusion_scope=scan_fusion_scope,
             use_max_domain_range_on_unstructured_shift=self.use_max_domain_range_on_unstructured_shift,
             halo=halo,
+            output_domains=output_domains,
         )
 
         sdfg = gtx_dace_lowering.lower_program_to_sdfg(ir, offset_provider_type)
@@ -631,10 +676,15 @@ class DaCeTranslator(
         program: itir.Program = inp.data
         assert isinstance(program, itir.Program)
 
+        output_domains = _output_domains(
+            program,
+            inp.args.argument_descriptor_contexts.get(arguments.FieldDomainDescriptor),
+        )
         sdfg = self.generate_sdfg(
             program,
             inp.args.offset_provider,  # TODO(havogt): should be offset_provider_type once the transformation don't require run-time info
             halo=self.halo,
+            output_domains=output_domains,
         )
 
         arg_types = inp.args.args

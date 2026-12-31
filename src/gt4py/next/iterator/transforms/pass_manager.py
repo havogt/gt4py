@@ -7,6 +7,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 import warnings
 from collections import Counter
+from collections.abc import Sequence
 from typing import Optional, Protocol
 
 from gt4py.next import common, utils
@@ -29,6 +30,7 @@ from gt4py.next.iterator.transforms import (
     remove_broadcast,
     symbol_ref_utils,
     unread_halo_exchanges,
+    widen_output_domains,
 )
 from gt4py.next.iterator.transforms.collapse_list_get import CollapseListGet
 from gt4py.next.iterator.transforms.collapse_tuple import CollapseTuple
@@ -303,6 +305,7 @@ def apply_fieldview_transforms(
     #  to work with / translate domains.
     use_max_domain_range_on_unstructured_shift: Optional[bool] = None,
     halo: place_halo_exchanges.HaloDescription | None = None,
+    output_domains: Sequence[widen_output_domains.OutputDomain] | None = None,
 ) -> itir.Program:
     offset_provider_type = common.offset_provider_to_type(offset_provider)
 
@@ -351,6 +354,16 @@ def apply_fieldview_transforms(
         owned_domains=halo.owned_domains if halo is not None else None,
         local_domains=halo.local_domains if halo is not None else None,
     )
+    if halo is not None and output_domains is not None:
+        widened = widen_output_domains.widen_output_domains(ir, output_domains=output_domains)
+        if widened is not ir:
+            ir = infer_domain.infer_program(
+                widened,
+                symbolic_domain_sizes=symbolic_domain_sizes,
+                offset_provider=offset_provider,
+                owned_domains=halo.owned_domains,
+                local_domains=halo.local_domains,
+            )
     if halo is not None:
         without_levels = unread_halo_exchanges.halo_exchanges_without_levels(ir)
         ir = unread_halo_exchanges.RemoveHaloExchanges(
